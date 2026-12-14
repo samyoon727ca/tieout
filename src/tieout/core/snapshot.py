@@ -15,16 +15,18 @@ VERSIONS = (__version__, duckdb.__version__, version("sqlglot"))
 SETTINGS = ("autoinstall_known_extensions", "autoload_known_extensions", "allow_community_extensions")
 NAME = r"[A-Za-z_][A-Za-z_0-9]*"
 
-class Fence(ValueError):
-    pass
+class Fence(ValueError): ...
 
 def connect(database: str = ":memory:", read_only: bool = False) -> duckdb.DuckDBPyConnection:
     db = duckdb.connect(database, read_only=read_only, config=dict.fromkeys(SETTINGS, "false"))
-    values: dict[str, str] = dict(db.execute("SET TimeZone='UTC'; SELECT name,value FROM duckdb_settings()").fetchall())
-    if any(values.get(k) != "false" for k in SETTINGS):
+    try:
+        values: dict[str, str] = dict(db.execute("SET TimeZone='UTC'; SELECT name,value FROM duckdb_settings()").fetchall())
+        if any(values.get(k) != "false" for k in SETTINGS):
+            raise Fence("EXTENSIONS")
+        return db
+    except BaseException:
         db.close()
-        raise Fence("EXTENSIONS")
-    return db
+        raise
 
 def local(name: str, output: bool = False) -> Path:
     invalid = re.compile(r"[:?*\[\]\\\x00]|^//").search

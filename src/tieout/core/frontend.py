@@ -7,7 +7,7 @@ import sqlglot
 
 from .snapshot import NAME, Fence, Snapshot
 
-INTEGER = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}
+INTEGER = {"TINYINT": 3, "SMALLINT": 5, "INTEGER": 10, "BIGINT": 19, "HUGEINT": 39}
 ID = rf'(?:{NAME}|"{NAME}")'
 DECIMAL = r"DECIMAL\((\d+),(\d+)\)"
 
@@ -103,18 +103,17 @@ class Query:
 
     def column(self, group: Column | None = None, group_alias: str = "") -> Column:
         start = self.i
-        alias, name = (s.strip('"') for s in self.read(rf'(?:({ID}) \. )?({ID}) '))
+        alias, name = (s.strip('"') for s in self.read(rf"(?:{self.alias_id}\. )?+{self.alias_id}"))
         matches = [cols[name] for a, cols in self.scope.items() if (not alias or a == alias) and name in cols]
         if not matches and group and not alias and name == group_alias:
             matches = [group]
         self.require(len(matches) == 1, "COLUMN", start)
         self.refs[self.mark("column", start)] = col = matches[0]
-        scalar = re.fullmatch(rf"{DECIMAL}|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", col.type)
-        self.require(col.type in INTEGER | {"VARCHAR", "DATE", "BOOLEAN"} or scalar is not None, "TYPE", start)
+        self.require(col.type in INTEGER or bool(re.fullmatch(rf"{DECIMAL}|VARCHAR|DATE|BOOLEAN|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", col.type)), "TYPE", start)
         return col
 
     def scan(self, fact: bool = False, cte: bool = False) -> str:
-        start, name = self.i, self.read(rf"({ID}) ")[0].strip('"')
+        start, name = self.i, self.read(self.alias_id)[0].strip('"')
         alias = self.alias(table=True) or name
         self.require((name == self.fact) == fact and alias not in self.scope, "SCAN", start)
         self.scans[self.mark("scan", start)] = name, alias
@@ -145,7 +144,7 @@ class Query:
             b = self.column()
             a, b = (b, a) if b.alias == self.base else (a, b)
             self.require(a.alias == self.base and b.alias == dim and self.deduped.get(dim, b.name) == b.name, "JOIN_KEY", start)
-            self.require(a.type == b.type or {a.type, b.type} <= INTEGER, "JOIN_TYPE", start)
+            self.require(a.type == b.type or {a.type, b.type} <= INTEGER.keys(), "JOIN_TYPE", start)
             self.joins[self.mark("join", start)] = ("left" if self.text.startswith("left ", start) else "inner", a, b)
         for start in self.items("where ", "and "):
             col = self.column()
@@ -155,13 +154,13 @@ class Query:
                 literal, decimal = self.i, re.fullmatch(DECIMAL, col.type)
                 if col.type in INTEGER or decimal:
                     whole, fraction = self.read(r"(?:- )?(?=[0-9.]{1,39} )([0-9]{1,38})(?:\.([0-9]+))? ")
-                    precision, scale = map(int, decimal.groups()) if decimal else (0, 0)
+                    precision, scale = map(int, decimal.groups()) if decimal else (INTEGER[col.type] if fraction else 0, 0)
                     self.require(max(precision - scale, len(whole.lstrip("0"))) + max(scale, len(fraction)) <= 38, "PRECISION", literal)
                 else:
                     self.read("(?:true|false) " if col.type == "BOOLEAN" else "'(?:[^']|'')*' ")
                     if col.type == "DATE" or col.type.startswith("TIMESTAMP"):
                         value = self.sql[self.starts[literal]+1:self.ends[self.i]-1].replace("''", "'")
-                        valid = self.snap.db.execute(f"SELECT TRY_CAST(? AS {col.type}) IS NOT NULL", [value]).fetchone()
+                        valid = self.snap.db.execute(f"SELECT isfinite(TRY_CAST(? AS {col.type}))", [value]).fetchone()
                         self.require(valid == (True,), "TEMPORAL_LITERAL", literal)
             self.mark("predicate", start)
 
@@ -209,8 +208,7 @@ class Query:
                         if self.take(r"\* "):
                             b = self.column()
                             self.require(a.alias == self.base and b.alias != self.base and bool(re.fullmatch(DECIMAL, b.type)), "PRODUCT", start)
-                            digits = {"TINYINT": 3, "SMALLINT": 5, "INTEGER": 10, "BIGINT": 19}.get(a.type, 39)
-                            self.require(digits + int(b.type[8:].split(",")[0]) <= 38, "PRECISION", start)
+                            self.require(INTEGER.get(a.type, 39) + int(b.type[8:].split(",")[0]) <= 38, "PRECISION", start)
                 self.read(r"\) ")
                 self.mark("expression", start)
                 names &= self.alias() == measure

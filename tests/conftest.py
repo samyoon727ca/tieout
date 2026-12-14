@@ -17,15 +17,15 @@ SIMPLE = "select region, sum(amount) as revenue from orders group by region"
 class Case:
     def __init__(self, root: Path):
         self.root = root
-        self.db = root / "snap.duckdb"
-        self.out = root / "review.duckdb"
-        self.old = root / "old.sql"
-        self.new = root / "new.sql"
+        self.db, self.out = root / "snap.duckdb", root / "review.duckdb"
+        self.old, self.new = root / "old.sql", root / "new.sql"
         self.queries(SIMPLE, SIMPLE)
         self.execute("""
             create table orders(id integer, customer integer, region varchar, amount decimal(12,2),
-                                quantity integer, bad double);
-            insert into orders values (10, 1, 'a', 12.30, 1, 'NaN'), (20, 2, NULL, NULL, 2, 'Infinity');
+                                quantity integer, bad double, placed date, "distinct" varchar, "null" int,
+                                "true" boolean, "select" int, "drop" int);
+            insert into orders(id, customer, region, amount, quantity, bad) values
+                (10, 1, 'a', 12.30, 1, 'NaN'), (20, 2, NULL, NULL, 2, 'Infinity');
             create table addresses(customer integer, label varchar, updated timestamp,
                                    priority integer, price decimal(9,2));
             insert into addresses values (1, 'E', NULL, 1, 4.00), (1, 'W', NULL, 2, 5.00);

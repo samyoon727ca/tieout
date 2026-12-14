@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+from unittest.mock import patch
 
 import duckdb
 import pytest
@@ -19,17 +20,15 @@ def test_v16_validation_only(case):
     assert not run.stderr and run.stdout.startswith("Validation only ")
     assert VERSIONS == (tieout.__version__, duckdb.__version__, sqlglot.__version__)
     assert str(VERSIONS) in run.stdout and "'orders': (2," in run.stdout
-    assert [p.read_bytes() for p in files] == original
-    assert not case.out.exists()
+    assert [p.read_bytes() for p in files] == original and not case.out.exists()
 
 def test_v16_reorder(case):
     def capture(name="orders"):
         with snapshot(case.args()) as snap:
             return snap.tables[name].fingerprint(snap.db)
 
-    first = capture()
+    count, digest = first = capture()
     assert first == capture()
-    count, digest = first
     assert count == 2 and len(bytes.fromhex(digest)) == 32
     case.execute("create or replace table orders as select * from orders order by id desc")
     assert capture() != first
@@ -55,6 +54,13 @@ def test_v16_refusal(case):
     assert run.returncode == 2 and not run.stdout and run.stderr == "OUTPUT_EXISTS\n"
     assert case.out.read_bytes() == b"preserve me"
 
+@patch("duckdb.connect")
+def test_v19_setup_failure(factory):
+    factory.return_value.execute.side_effect = RuntimeError("setup")
+    with pytest.raises(RuntimeError, match="setup"):
+        connect()
+    factory.return_value.close.assert_called_once_with()
+
 def test_v19_offline(case):
     def verify(db):
         settings = dict(db.execute("select name,value from duckdb_settings()").fetchall())
@@ -75,8 +81,7 @@ def test_v19_parquet(case):
     path = case.root / "file's orders.parquet"
     with connect(str(case.db), read_only=True) as db:
         db.sql("select * from orders order by id desc").write_parquet(str(path))
-    original = path.read_bytes()
-    registration = f"sales={path}"
+    original, registration = path.read_bytes(), f"sales={path}"
     with snapshot(case.args(registration)) as snap:
         table = snap.tables["sales"]
         assert table.filename == path.name and table.identity == "file_row_number"
@@ -87,7 +92,6 @@ def test_v19_parquet(case):
     run = case.cli("--parquet", registration, fact="sales.id")
     assert run.returncode == 4 and run.stderr == "" and "'sales': (2," in run.stdout
     assert path.read_bytes() == original and not case.out.exists()
-
 
 @pytest.mark.parametrize("bad", ["s3://bucket/input", "https://example.invalid/x", "file:///tmp/x",
                                  "//host/share", "*.parquet", "files[1]", "orders?.db"])
@@ -109,6 +113,5 @@ def test_v19_symlink_loop(case):
 
 def test_v19_subprocess_isolation():
     if sys.platform == "linux" and "GITHUB_ACTIONS" in os.environ:
-        result = subprocess.run([sys.executable, "-c", "import socket; print(socket.if_nameindex())"],
-                                capture_output=True, text=True, check=True)
-        assert result.stdout.strip() == "[(1, 'lo')]"
+        cmd = [sys.executable, "-c", "import socket; print(socket.if_nameindex())"]
+        assert subprocess.check_output(cmd, text=True).strip() == "[(1, 'lo')]"

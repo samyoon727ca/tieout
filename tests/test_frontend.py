@@ -38,22 +38,19 @@ def test_v09_scans(case, scans):
     assert case.reject(6).startswith("new:1:")
 
 @pytest.mark.parametrize("expected,expr", [
-    ("20 TYPE", "sum(bad)"), ("27 GRAMMAR", "sum(amount / 2)"), ("20 GRAMMAR", "sum(1.0e1)"),
-    ("20 GRAMMAR", "sum('NaN'::float)"), ("20 GRAMMAR", "sum('Infinity'::double)"),
-    ("20 GRAMMAR", "sum('-inf'::real)"), ("20 COLUMN", "sum(random())"), ("16 COLUMN", "now()"),
-    ("20 COLUMN", "sum(coalesce(amount, 0))"), ("20 COLUMN", "sum(case when id>0 then amount end)"),
-    ("16 COLUMN", "avg(amount)"), ("22 COLUMN", "count(distinct id)"), ("20 COLUMN", "sum(sum(id))"),
-    ("28 OUTPUT", "sum(amount) over ()"), ("20 GRAMMAR", "sum((select 1))"),
-    ("20 COLUMN", "sum(cast(amount as int))"), ("16 PRODUCT", "sum(amount * quantity)"), ("16 COLUMN", "evil(id)"),
+    *(("20 GRAMMAR", f"sum({arg})") for arg in ("1.0e1", "'NaN'::float", "'Infinity'::double", "'-inf'::real",
+        "case when id>0 then amount end", "(select 1)", "cast(amount as int)", "NULL", "orders.null", "true.id")),
+    *(("20 COLUMN", f"sum({arg})") for arg in ("random()", "coalesce(amount, 0)", "sum(id)")),
+    *(("16 COLUMN", expr) for expr in ("now()", "avg(amount)", "evil(id)")),
+    ("22 GRAMMAR", "count(distinct id)"), ("22 GRAMMAR", "count(NULL)"), ("20 TYPE", "sum(bad)"),
+    ("27 GRAMMAR", "sum(amount / 2)"), ("28 OUTPUT", "sum(amount) over ()"), ("16 PRODUCT", "sum(amount * quantity)"),
 ])
 def test_v14_measures(case, expected, expr):
     case.queries(SIMPLE, SIMPLE.replace("sum(amount)", expr))
     assert case.reject(6) == f"new:1:{expected}\n"
 
-@pytest.mark.parametrize("suffix", [
-    "having count(*) > 1", "union all " + SIMPLE, "union " + SIMPLE,
-    "order by revenue", "limit 1", "; copy orders to 'leak.csv'",
-])
+@pytest.mark.parametrize("suffix", ["having count(*) > 1", "union all " + SIMPLE, "union " + SIMPLE,
+                                    "order by revenue", "limit 1", "; copy orders to 'leak.csv'"])
 def test_v14_tail(case, suffix):
     case.queries(SIMPLE + "\n    " + suffix, SIMPLE)
     column = 7 if suffix.startswith(";") else 5
@@ -62,12 +59,14 @@ def test_v14_tail(case, suffix):
 
 @pytest.mark.parametrize("expected,query", [
     *(("1:44 SCAN", SIMPLE.replace("orders", src)) for src in ("read_parquet('https://example.invalid/data.parquet')", "other.main.orders")),
-    *(("1:44 GRAMMAR", SIMPLE.replace("orders", src)) for src in ("'/tmp/other.parquet'", "(select * from orders)")),
+    *(("1:44 GRAMMAR", SIMPLE.replace("orders", src)) for src in ("'/tmp/other.parquet'", "(select * from orders)", "join")),
     ("1:51 GRAMMAR", SIMPLE.replace("orders", "orders using sample 2")),
-    ("1:8 COLUMN", SIMPLE.replace("select", "select distinct on (region)")),
+    *(("1:8 GRAMMAR", SIMPLE.replace("select", prefix)) for prefix in ("SELECT DISTINCT", "select distinct on (region)")),
+    *(("1:57 GRAMMAR", SIMPLE.replace("group by", f"where {expr} group by")) for expr in ("TRUE = TRUE", "NULL IS NULL")),
+    ("2:9 GRAMMAR", SIMPLE.replace("group by", "\n  where select = 0 group by")),
     ("1:28 PARSE", SIMPLE.replace("as revenue", "value")), ("1:15 PARSE", SIMPLE.replace("region,", "region Key,")),
     ("3:26 PARSE", DEDUPE.replace("SELECT *", "SELECT customer, label value, price")),
-    ("3:50 TEMPORAL_LITERAL", DEDUPE.replace("a.priority > 0", "a.updated = 'not a date'")),
+    *(("3:50 TEMPORAL_LITERAL", DEDUPE.replace("a.priority > 0", f"a.updated = '{v}'")) for v in ("not a date", "infinity", "-infinity")),
     ("1:16 GROUP_TYPE", SIMPLE.replace("region,", "region, id,")),
     ("1:57 TYPE", SIMPLE.replace("group by", "where bad <> 'NaN' group by")),
     ("1:62 GRAMMAR", SIMPLE.replace("group by", "where id > 1e3 group by")),
@@ -98,7 +97,6 @@ def test_v14_grammar(case, expected, query):
     assert case.reject(6) == f"old:{expected}\n"
 
 def test_v14_date_literal(case):
-    case.execute("alter table orders add placed date")
     sql = SIMPLE.replace("group by", "where placed = '2024-02-29' group by")
     case.queries(sql, sql.replace("2024", "2023"))
     assert case.reject(6) == "new:1:66 TEMPORAL_LITERAL\n"
@@ -106,14 +104,15 @@ def test_v14_date_literal(case):
 def test_v14_new_parse_error(case):
     case.queries(SIMPLE, SIMPLE.replace("group by", "\r\nwhere region = 'unfinished\r\ngroup by"))
     assert case.reject(6) == "new:2:16 PARSE\n"
-    case.execute('alter table orders add column "select" int')
-    case.queries(SIMPLE, SIMPLE.replace("group by", "\n  where select = 0 group by"))
+    case.queries(SIMPLE, SIMPLE.replace("group by", "\n  where drop = 0 group by"))
     assert case.reject(6) == "new:2:9 PARSE\n"
 
-@pytest.mark.parametrize("dtype", ["decimal(12,2)[]", "decimal(12,2)[2]", "timestamp[]"])
-def test_v14_nested_columns(case, dtype):
-    case.execute(f"alter table orders drop amount; alter table orders add amount {dtype}")
-    assert case.reject(6) == "old:1:20 TYPE\n"
+@pytest.mark.parametrize("dtype,scale", [("tinyint", 35), ("smallint", 33), ("integer", 28), ("bigint", 19), ("hugeint", 0)])
+def test_v14_integer_precision(case, dtype, scale):
+    case.execute(f"alter table orders alter id type {dtype}")
+    sql = SIMPLE.replace("group by", "where id > 1{} group by")
+    case.queries(sql.format("." + "9"*scale if scale else ""), sql.format(".5" + "9"*scale))
+    assert case.reject(6) == "new:1:62 PRECISION\n"
 
 def test_v14_cte_bindings(case):
     sql = """with d as (select customer, label as a, label as b from addresses)
@@ -133,10 +132,8 @@ def test_v15_original_slices(case):
         assert len(set(query.sources)) == len(query.sources)
         for s in query.sources:
             assert s.side == "old"
-            assert s.end_line == sql[:s.end].count("\n") + 1
-            assert s.end_column == len(sql[:s.end].split("\n")[-1]) + 1
-            assert sql[:s.start].count("\n") + 1 == s.line
-            assert s.column == len(sql[:s.start].split("\n")[-1]) + 1
+            for offset, line, column in ((s.start, s.line, s.column), (s.end, s.end_line, s.end_column)):
+                assert (line, column) == (sql[:offset].count("\n") + 1, len(sql[:offset].split("\n")[-1]) + 1)
             assert sql[s.start:s.end].strip() == sql[s.start:s.end] != ""
 
         def slices(kind):
@@ -145,8 +142,7 @@ def test_v15_original_slices(case):
         assert slices("scan") == ["addresses AS a", "orders o", "latest AS d", "addresses e"]
         assert slices("projection") == ["*", "d.label AS region", "SUM(o.quantity * d.price) AS revenue"]
         assert slices("expression") == ["SUM(o.quantity * d.price)"]
-        assert slices("join") == ["LEFT JOIN latest AS d ON o.customer = d.customer",
-                                  "JOIN addresses e ON e.customer = o.customer"]
+        assert slices("join") == ["LEFT JOIN latest AS d ON o.customer = d.customer", "JOIN addresses e ON e.customer = o.customer"]
         assert slices("predicate") == ["a.priority > 0", "o.id > 0", "o.id > 0", "e.label IS NOT NULL"]
         assert slices("qualify") == [sql[sql.index("QUALIFY"):sql.index(" = 1")+4]]
         assert slices("order") == ["ORDER BY a.updated DESC NULLS FIRST, a.priority"]
@@ -154,13 +150,12 @@ def test_v15_original_slices(case):
         assert query.partition == {"latest": "customer"}
         assert query.orders["latest"] == [(Column("a", "updated", "TIMESTAMP"), "desc", "first"),
                                           (Column("a", "priority", "INTEGER"), "asc", "last")]
-        assert [sql[s.start:s.end] for s, c in query.refs.items() if c.alias == "d"] == [
-            "d.customer", "d.label", "d.price", "d.label",
-        ]
+        refs = [sql[s.start:s.end] for s, c in query.refs.items() if c.alias == "d"]
+        assert refs == ["d.customer", "d.label", "d.price", "d.label"]
 
 @pytest.mark.parametrize("sql,measure", [
     (DEDUPE, "revenue"), (AREA, "revenue"), (DEDUPE.replace("a.priority > 0", "a.updated >= '2024-02-29 12:30:00'"), "revenue"),
-    *((SIMPLE.replace("sum(amount)", expr), "revenue") for expr in ("count(*)", "count(amount)")),
+    *((SIMPLE.replace("sum(amount)", expr), "revenue") for expr in ("count(*)", "count(amount)", 'sum("null")', 'sum(orders."null")')),
     *((SIMPLE.replace("group by", f"where amount < {value} group by"), "revenue") for value in ("9"*36 + ".99", "13." + "9"*28)),
     *((SIMPLE.replace("as revenue", f"AS {name}"), name) for name in ("as", "from", "value")),
     (SIMPLE.replace("as revenue", 'AS "from"'), "from"), (SIMPLE.replace("as revenue", '"value"'), "value"),
@@ -189,27 +184,29 @@ def test_contracts(case):
         assert case.reject(2) == "OUTPUT_NAME\n"
     case.queries(AREA.replace("area", "missing"), AREA.replace("by area", "by missing"))
     assert case.reject(6, "--by", "missing") == "new:1:74 COLUMN\n"
+    sql = SIMPLE.replace("region,", 'region as "all",').replace("by region", 'by "all"')
+    case.queries(sql, sql.replace('by "all"', 'by ALL'))
+    assert case.reject(6, "--by", "all") == "new:1:69 GRAMMAR\n"
     case.queries(SIMPLE.replace("orders", "absent"), SIMPLE)
     assert case.reject(2, fact="absent.id") == "CONTRACT\n"
 
 @pytest.mark.parametrize("ddl,reason", [
-    ("alter table orders add column rowid bigint", "IDENTITY"),
-    ("alter table orders rename to source; create view orders as select * from source", "BASE_TABLE"),
-    ("create or replace table orders(id int, region varchar, amount as (id + 1))", "BASE_TABLE"),
+    ("alter table orders add column rowid bigint", "old:1:44 IDENTITY"),
+    ("alter table orders rename to source; create view orders as select * from source", "old:1:44 BASE_TABLE"),
+    ("create or replace table orders(id int, region varchar, amount as (id + 1))", "old:1:44 BASE_TABLE"),
     ("create macro evil(a) as a + 1", "MACRO"),
+    ("alter table addresses alter column price type decimal(38,2)", "new:8:27 PRECISION"),
+    *((f"alter table orders drop amount; alter table orders add amount {dtype}", "old:1:20 TYPE")
+      for dtype in ("decimal(12,2)[]", "decimal(12,2)[2]", "timestamp[]")),
 ])
-def test_catalog(case, ddl, reason):
+def test_v14_catalog(case, ddl, reason):
     case.execute(ddl)
-    assert case.reject(6).strip().endswith(reason)
+    case.queries(SIMPLE, DEDUPE)
+    assert case.reject(6) == reason + "\n"
 
 def test_default_text(case):
     case.execute("alter table orders add note varchar default 'GENERATED ALWAYS AS('")
     assert case.cli().returncode == 4
-
-def test_v14_product_precision(case):
-    case.execute("alter table addresses alter column price type decimal(38,2)")
-    case.queries(SIMPLE, DEDUPE)
-    assert case.reject(6).strip().endswith(" PRECISION")
 
 def test_v15_renamed_cte_key(case):
     sql = DEDUPE.replace("SELECT *", "SELECT a.customer AS key_col, label, price")
