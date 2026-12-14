@@ -21,12 +21,10 @@ JOIN addresses e ON e.customer = o.customer
 WHERE o.id > 0 AND o.id > 0 AND e.label IS NOT NULL
 GROUP BY d.label;"""
 
-
 @pytest.mark.parametrize("key", ["NULL", "10"])
 def test_v09_fact_constraint(case, key):
     case.execute(f"insert into orders(id) values ({key})")
     assert case.reject(2) == "FACT_KEY\n"
-
 
 @pytest.mark.parametrize("scans", [
     "orders o join orders p on o.id = p.id",
@@ -38,7 +36,6 @@ def test_v09_fact_constraint(case, key):
 def test_v09_scans(case, scans):
     case.queries(SIMPLE, SIMPLE.replace("from orders", f"from {scans}"))
     assert case.reject(6).startswith("new:1:")
-
 
 @pytest.mark.parametrize("expected,expr", [
     ("20 TYPE", "sum(bad)"), ("27 GRAMMAR", "sum(amount / 2)"), ("20 GRAMMAR", "sum(1.0e1)"),
@@ -53,7 +50,6 @@ def test_v14_measures(case, expected, expr):
     case.queries(SIMPLE, SIMPLE.replace("sum(amount)", expr))
     assert case.reject(6) == f"new:1:{expected}\n"
 
-
 @pytest.mark.parametrize("suffix", [
     "having count(*) > 1", "union all " + SIMPLE, "union " + SIMPLE,
     "order by revenue", "limit 1", "; copy orders to 'leak.csv'",
@@ -64,7 +60,6 @@ def test_v14_tail(case, suffix):
     assert case.reject(6) == f"old:2:{column} TRAILING_SQL\n"
     assert not (case.root / "leak.csv").exists()
 
-
 @pytest.mark.parametrize("expected,query", [
     ("1:44 SCAN", SIMPLE.replace("orders", "read_parquet('https://example.invalid/data.parquet')")),
     ("1:44 GRAMMAR", SIMPLE.replace("orders", "'/tmp/other.parquet'")),
@@ -72,6 +67,10 @@ def test_v14_tail(case, suffix):
     ("1:44 GRAMMAR", SIMPLE.replace("orders", "(select * from orders)")),
     ("1:51 GRAMMAR", SIMPLE.replace("orders", "orders using sample 2")),
     ("1:8 COLUMN", SIMPLE.replace("select", "select distinct on (region)")),
+    ("1:28 PARSE", SIMPLE.replace("as revenue", "value")),
+    ("1:15 PARSE", SIMPLE.replace("region,", "region Key,")),
+    ("3:26 PARSE", DEDUPE.replace("SELECT *", "SELECT customer, label value, price")),
+    ("3:50 TEMPORAL_LITERAL", DEDUPE.replace("a.priority > 0", "a.updated = 'not a date'")),
     ("1:16 GROUP_TYPE", SIMPLE.replace("region,", "region, id,")),
     ("1:57 TYPE", SIMPLE.replace("group by", "where bad <> 'NaN' group by")),
     ("1:62 GRAMMAR", SIMPLE.replace("group by", "where id > 1e3 group by")),
@@ -96,6 +95,11 @@ def test_v14_grammar(case, expected, query):
     case.queries(query, SIMPLE)
     assert case.reject(6) == f"old:{expected}\n"
 
+def test_v14_date_literal(case):
+    case.execute("alter table orders add placed date")
+    sql = SIMPLE.replace("group by", "where placed = '2024-02-29' group by")
+    case.queries(sql, sql.replace("2024", "2023"))
+    assert case.reject(6) == "new:1:66 TEMPORAL_LITERAL\n"
 
 def test_v14_new_parse_error(case):
     case.queries(SIMPLE, SIMPLE.replace("group by", "\r\nwhere region = 'unfinished\r\ngroup by"))
@@ -104,12 +108,10 @@ def test_v14_new_parse_error(case):
     case.queries(SIMPLE, SIMPLE.replace("group by", "\n  where select = 0 group by"))
     assert case.reject(6) == "new:2:9 PARSE\n"
 
-
 @pytest.mark.parametrize("dtype", ["decimal(12,2)[]", "decimal(12,2)[2]", "timestamp[]"])
 def test_v14_nested_columns(case, dtype):
     case.execute(f"alter table orders drop amount; alter table orders add amount {dtype}")
     assert case.reject(6) == "old:1:20 TYPE\n"
-
 
 def test_v14_cte_bindings(case):
     sql = """with d as (select customer, label as a, label as b from addresses)
@@ -119,7 +121,6 @@ group by d.b"""
     assert case.reject(6) == "new:3:1 GROUP\n"
     case.queries(SIMPLE, sql.replace("d.b", "d.a"))
     assert case.cli().returncode == 4
-
 
 def test_v15_original_slices(case):
     sql = DEDUPE.replace("\n", "\r\n")
@@ -155,9 +156,10 @@ def test_v15_original_slices(case):
             "d.customer", "d.label", "d.price", "d.label",
         ]
 
-
 @pytest.mark.parametrize("sql", [
     DEDUPE, AREA, SIMPLE.replace("sum(amount)", "count(*)"), SIMPLE.replace("sum(amount)", "count(amount)"),
+    DEDUPE.replace("a.priority > 0", "a.updated >= '2024-02-29 12:30:00'"),
+    SIMPLE.replace("as revenue", "AS value"), SIMPLE.replace("as revenue", '"value"'),
     'select SUM("amount") revenue, "region" from "orders" as "from" where id >= -2 group by region',
     """with dim as (select customer k, label as place from addresses where label <> 'X')
        select d.place as region, sum(o.amount) revenue from orders o
@@ -165,12 +167,11 @@ def test_v15_original_slices(case):
 ])
 def test_supported_queries_bind_in_duckdb(case, sql):
     args = case.args()
-    if sql == AREA:
-        args.by = "area"
+    args.by = "area" if sql == AREA else "region"
+    args.measure = "value" if "value" in sql else "revenue"
     with snapshot(args) as snap:
         query = Query(sql, "old", snap, args)
         assert snap.db.execute(query.sql).fetchall()
-
 
 def test_contracts(case):
     for fact in ("absent.id", "orders.missing", "orders.amount", "orders.id;"):
@@ -185,7 +186,6 @@ def test_contracts(case):
     assert case.reject(6, "--by", "missing") == "new:1:74 COLUMN\n"
     case.queries(SIMPLE.replace("orders", "absent"), SIMPLE)
     assert case.reject(2, fact="absent.id") == "CONTRACT\n"
-
 
 @pytest.mark.parametrize("ddl,reason", [
     ("alter table orders add column rowid bigint", "IDENTITY"),

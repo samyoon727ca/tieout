@@ -31,8 +31,8 @@ class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
     def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace):
         self.sql, self.side, self.snap, self.fact = sql, side, snap, args.fact.lower().split(".")[0]
-        keywords = snap.db.execute("SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category IN ('reserved','type_function')").fetchall()
-        self.alias_id = rf"(?!(?:{'|'.join(k for k, in keywords)}) )({ID}) "
+        self.keywords = dict(snap.db.execute("SELECT keyword_name, keyword_category FROM duckdb_keywords()").fetchall())
+        self.alias_id = rf"(?!(?:{'|'.join(k for k, c in self.keywords.items() if c in ('reserved','type_function'))}) )({ID}) "
         self.sources: list[Source] = []
         self.refs: dict[Source, Column] = {}
         self.scans: dict[Source, tuple[str, str]] = {}
@@ -94,9 +94,12 @@ class Query:
         self.require((match := self.take(pattern)) is not None, code)
         return match.groups("") if match else ()
 
-    def alias(self) -> str:
-        pattern = self.alias_id if self.take("as ") else rf"(?:(?!over ){self.alias_id})?"
-        return self.read(pattern, "PARSE")[0].strip('"')
+    def alias(self, table: bool = False) -> str:
+        start, explicit = self.i, self.take("as ")
+        pattern = self.alias_id if table else rf"({ID}) "
+        name = self.read(pattern if explicit else rf"(?:(?!from |over ){pattern})?", "PARSE")[0]
+        self.require(table or bool(explicit) or name not in self.keywords, "PARSE", start)
+        return name.strip('"')
 
     def column(self, group: Column | None = None, group_alias: str = "") -> Column:
         start = self.i
@@ -105,16 +108,14 @@ class Query:
         if not matches and group and not alias and name == group_alias:
             matches = [group]
         self.require(len(matches) == 1, "COLUMN", start)
-        col = matches[0]
+        self.refs[self.mark("column", start)] = col = matches[0]
         scalar = re.fullmatch(rf"{DECIMAL}|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", col.type)
         self.require(col.type in INTEGER | {"VARCHAR", "DATE", "BOOLEAN"} or scalar is not None, "TYPE", start)
-        self.refs[self.mark("column", start)] = col
         return col
 
     def scan(self, fact: bool = False, cte: bool = False) -> str:
-        start = self.i
-        name = self.read(rf"({ID}) ")[0].strip('"')
-        alias = self.alias() or name
+        start, name = self.i, self.read(rf"({ID}) ")[0].strip('"')
+        alias = self.alias(table=True) or name
         self.require((name == self.fact) == fact and alias not in self.scope, "SCAN", start)
         self.scans[self.mark("scan", start)] = name, alias
         if name in self.ctes:
@@ -155,18 +156,21 @@ class Query:
                 if col.type in INTEGER or re.fullmatch(DECIMAL, col.type):
                     self.read(r"(?:- )?(?=[0-9.]{1,39} )[0-9]{1,38}(?:\.[0-9]+)? ")
                 else:
+                    literal = self.i
                     self.read("(?:true|false) " if col.type == "BOOLEAN" else "'(?:[^']|'')*' ")
+                    if col.type == "DATE" or col.type.startswith("TIMESTAMP"):
+                        value = self.sql[self.starts[literal]+1:self.ends[self.i]-1].replace("''", "'")
+                        valid = self.snap.db.execute(f"SELECT TRY_CAST(? AS {col.type}) IS NOT NULL", [value]).fetchone()
+                        self.require(valid == (True,), "TEMPORAL_LITERAL", literal)
             self.mark("predicate", start)
 
     def dimension(self, name: str) -> None:
         self.select(False)
         self.require(name != self.fact and name not in self.ctes and all(n != name for n, _ in self.scans.values()), "CTE")
-        start = self.i
-        if self.take(r"qualify row_number \( \) over \( partition by "):
+        if qualify := self.take(r"qualify row_number \( \) over \( partition by "):
             self.partition[name] = self.column().name
-            order = self.i
+            order, self.orders[name] = self.i, []
             self.read("order by ")
-            self.orders[name] = []
             for _ in self.items():
                 self.require(len(self.orders[name]) < 2, "ORDER")
                 col = self.column()
@@ -174,10 +178,9 @@ class Query:
                 self.orders[name].append((col, direction or "asc", nulls or "last"))
             self.mark("order", order)
             self.read(r"\) = 1 ")
-            self.mark("qualify", start)
+            self.mark("qualify", qualify.start())
         self.read(r"\) ")
-        resume, self.i = self.i, self.projection
-        self.ctes[name] = {}
+        resume, self.i, self.ctes[name] = self.i, self.projection, {}
         for start in self.items():
             if self.take(r"\* "):
                 self.require(not self.ctes[name], "STAR", start)

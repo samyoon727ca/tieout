@@ -19,9 +19,6 @@ where = ["src"]
 testpaths = ["tests"]
 addopts = "--strict-config --strict-markers"
 
-[tool.ruff]
-target-version = "py311"
-
-[tool.mypy]
-strict = true
-files = ["src/tieout/core"]
+[tool]
+ruff.target-version = "py311"
+mypy = {strict = true, files = ["src/tieout/core"]}
