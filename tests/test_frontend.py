@@ -1,5 +1,3 @@
-import re
-
 import duckdb
 import pytest
 import sqlglot
@@ -41,57 +39,78 @@ def test_v09_scans(case, scans):
     assert case.reject(6).startswith("new:1:")
 
 
-@pytest.mark.parametrize("expr", [
-    "sum(bad)", "sum(amount / 2)", "sum(1.0e1)", "sum('NaN'::float)",
-    "sum('Infinity'::double)", "sum('-inf'::real)", "sum(random())", "now()",
-    "sum(coalesce(amount, 0))", "sum(case when id>0 then amount end)",
-    "avg(amount)", "count(distinct id)", "sum(sum(id))", "sum(amount) over ()",
-    "sum((select 1))", "sum(cast(amount as int))", "sum(amount * quantity)", "evil(id)",
+@pytest.mark.parametrize("expected,expr", [
+    ("20 TYPE", "sum(bad)"), ("27 GRAMMAR", "sum(amount / 2)"), ("20 GRAMMAR", "sum(1.0e1)"),
+    ("20 GRAMMAR", "sum('NaN'::float)"), ("20 GRAMMAR", "sum('Infinity'::double)"),
+    ("20 GRAMMAR", "sum('-inf'::real)"), ("20 COLUMN", "sum(random())"), ("16 COLUMN", "now()"),
+    ("20 COLUMN", "sum(coalesce(amount, 0))"), ("20 COLUMN", "sum(case when id>0 then amount end)"),
+    ("16 COLUMN", "avg(amount)"), ("22 COLUMN", "count(distinct id)"), ("20 COLUMN", "sum(sum(id))"),
+    ("28 OUTPUT", "sum(amount) over ()"), ("20 GRAMMAR", "sum((select 1))"),
+    ("20 COLUMN", "sum(cast(amount as int))"), ("16 PRODUCT", "sum(amount * quantity)"), ("16 COLUMN", "evil(id)"),
 ])
-def test_v14_measures(case, expr):
+def test_v14_measures(case, expected, expr):
     case.queries(SIMPLE, SIMPLE.replace("sum(amount)", expr))
-    assert re.fullmatch(r"new:1:\d+ [A-Z_]+\n", case.reject(6))
+    assert case.reject(6) == f"new:1:{expected}\n"
 
 
-@pytest.mark.parametrize(("suffix", "reason"), [
-    ("having count(*) > 1", "TRAILING_SQL"),
-    ("union all " + SIMPLE, "TRAILING_SQL"),
-    ("union " + SIMPLE, "TRAILING_SQL"),
-    ("order by revenue", "TRAILING_SQL"),
-    ("limit 1", "TRAILING_SQL"),
-    ("; copy orders to 'leak.csv'", "TRAILING_SQL"),
+@pytest.mark.parametrize("suffix", [
+    "having count(*) > 1", "union all " + SIMPLE, "union " + SIMPLE,
+    "order by revenue", "limit 1", "; copy orders to 'leak.csv'",
 ])
-def test_v14_tail(case, suffix, reason):
+def test_v14_tail(case, suffix):
     case.queries(SIMPLE + "\n    " + suffix, SIMPLE)
     column = 7 if suffix.startswith(";") else 5
-    assert case.reject(6) == f"old:2:{column} {reason}\n"
+    assert case.reject(6) == f"old:2:{column} TRAILING_SQL\n"
     assert not (case.root / "leak.csv").exists()
 
 
-@pytest.mark.parametrize("query", [
-    SIMPLE.replace("orders", "read_parquet('https://example.invalid/data.parquet')"),
-    SIMPLE.replace("orders", "'/tmp/other.parquet'"),
-    SIMPLE.replace("orders", "other.main.orders"),
-    SIMPLE.replace("orders", "(select * from orders)"),
-    SIMPLE.replace("orders", "orders using sample 2"),
-    SIMPLE.replace("select", "select distinct on (region)"),
-    SIMPLE.replace("region,", "region, id,"),
-    SIMPLE.replace("group by", "where bad <> 'NaN' group by"),
-    SIMPLE.replace("group by", "where id > 1e3 group by"),
-    SIMPLE.replace("group by", "where id > 0 or id is null group by"),
-    SIMPLE.replace("group by", "where id in (select id from orders) group by"),
-    "with recursive x as (select * from addresses) " + SIMPLE,
-    "install httpfs", "attach 'x.duckdb' as x", "load httpfs",
-    DEDUPE.replace("o.id > 0", "d.label = 'E'"),
-    DEDUPE.replace("PARTITION BY a.customer", "PARTITION BY a.priority"),
-    DEDUPE.replace("ROW_NUMBER", "RANK"),
-    DEDUPE.replace("a.priority\n", "a.priority, a.customer\n"),
-    DEDUPE.replace("a.priority\n", "a.priority + 1\n"),
-    DEDUPE.replace("GROUP BY", "JOIN addresses q ON q.customer = o.id GROUP BY"),
+@pytest.mark.parametrize("expected,query", [
+    ("1:44 SCAN", SIMPLE.replace("orders", "read_parquet('https://example.invalid/data.parquet')")),
+    ("1:44 GRAMMAR", SIMPLE.replace("orders", "'/tmp/other.parquet'")),
+    ("1:44 SCAN", SIMPLE.replace("orders", "other.main.orders")),
+    ("1:44 GRAMMAR", SIMPLE.replace("orders", "(select * from orders)")),
+    ("1:51 GRAMMAR", SIMPLE.replace("orders", "orders using sample 2")),
+    ("1:8 COLUMN", SIMPLE.replace("select", "select distinct on (region)")),
+    ("1:16 GROUP_TYPE", SIMPLE.replace("region,", "region, id,")),
+    ("1:57 TYPE", SIMPLE.replace("group by", "where bad <> 'NaN' group by")),
+    ("1:62 GRAMMAR", SIMPLE.replace("group by", "where id > 1e3 group by")),
+    ("1:64 GRAMMAR", SIMPLE.replace("group by", "where id > 0 or id is null group by")),
+    ("1:60 GRAMMAR", SIMPLE.replace("group by", "where id in (select id from orders) group by")),
+    ("1:6 GRAMMAR", "with recursive x as (select * from addresses) " + SIMPLE),
+    ("1:1 GRAMMAR", "install httpfs"), ("1:1 GRAMMAR", "attach 'x.duckdb' as x"), ("1:1 GRAMMAR", "load httpfs"),
+    ("12:7 DEDUPE_FILTER", DEDUPE.replace("o.id > 0", "d.label = 'E'")),
+    ("10:1 JOIN_KEY", DEDUPE.replace("PARTITION BY a.customer", "PARTITION BY a.priority")),
+    ("4:3 GRAMMAR", DEDUPE.replace("ROW_NUMBER", "RANK")),
+    ("5:78 ORDER", DEDUPE.replace("a.priority\n", "a.priority, a.customer\n")),
+    ("5:77 GRAMMAR", DEDUPE.replace("a.priority\n", "a.priority + 1\n")),
+    ("13:1 GRAMMAR", DEDUPE.replace("GROUP BY", "JOIN addresses q ON q.customer = o.id GROUP BY")),
+    ("2:6 PARSE", SIMPLE.replace("orders", "orders\n  as select")),
+    ("12:27 PARSE", DEDUPE.replace("AND o.id > 0", "AND o.id > 'broken")),
 ])
-def test_v14_grammar(case, query):
+def test_v14_grammar(case, expected, query):
     case.queries(query, SIMPLE)
-    assert re.fullmatch(r"old:\d+:\d+ [A-Z_]+\n", case.reject(6))
+    assert case.reject(6) == f"old:{expected}\n"
+
+
+def test_v14_new_parse_error(case):
+    case.queries(SIMPLE, SIMPLE.replace("group by", "\r\nwhere region = 'unfinished\r\ngroup by"))
+    assert case.reject(6) == "new:2:16 PARSE\n"
+
+
+@pytest.mark.parametrize("dtype", ["decimal(12,2)[]", "decimal(12,2)[2]", "timestamp[]"])
+def test_v14_nested_columns(case, dtype):
+    case.execute(f"alter table orders drop amount; alter table orders add amount {dtype}")
+    assert case.reject(6) == "old:1:20 TYPE\n"
+
+
+def test_v14_cte_bindings(case):
+    sql = """with d as (select customer, label as a, label as b from addresses)
+select d.a as region, sum(o.amount) revenue from orders o join d on o.customer = d.customer
+group by d.b"""
+    case.queries(SIMPLE, sql)
+    assert case.reject(6) == "new:3:1 GROUP\n"
+    case.queries(SIMPLE, sql.replace("d.b", "d.a"))
+    assert case.cli().returncode == 4
 
 
 def test_v15_original_slices(case):
@@ -158,16 +177,24 @@ def test_contracts(case):
     assert case.reject(2) == "CONTRACT\n"
     case.queries(SIMPLE, SIMPLE.replace("revenue", "sales"))
     assert case.reject(2) == "OUTPUT_NAME\n"
+    case.queries(SIMPLE.replace("orders", "absent"), SIMPLE)
+    assert case.reject(2, fact="absent.id") == "CONTRACT\n"
 
 
 @pytest.mark.parametrize("ddl,reason", [
     ("alter table orders add column rowid bigint", "IDENTITY"),
     ("alter table orders rename to source; create view orders as select * from source", "BASE_TABLE"),
+    ("create or replace table orders(id int, region varchar, amount as (id + 1))", "BASE_TABLE"),
     ("create macro evil(a) as a + 1", "MACRO"),
 ])
 def test_catalog(case, ddl, reason):
     case.execute(ddl)
     assert case.reject(6).strip().endswith(reason)
+
+
+def test_default_text(case):
+    case.execute("alter table orders add note varchar default 'GENERATED ALWAYS AS('")
+    assert case.cli().returncode == 4
 
 
 def test_star_projection_resolution(case):

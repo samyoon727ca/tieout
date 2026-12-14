@@ -27,16 +27,17 @@ def connect(database: str = ":memory:", read_only: bool = False) -> duckdb.DuckD
     return db
 
 def local(name: str, output: bool = False) -> Path:
-    def check(s: str) -> None:
-        if not s or re.search(r"[:?*\[\]\\]|^//", s):
-            raise ValueError("LOCAL_PATH")
-    check(name)
+    invalid = re.compile(r"[:?*\[\]\\]|^//").search
+    if not name or invalid(name):
+        raise ValueError("LOCAL_PATH")
     path = Path(name)
     if output and (path.exists() or path.is_symlink()):
         raise ValueError("OUTPUT_EXISTS")
-    path = path.resolve(strict=not output)
-    check(str(path))
-    if not (path.parent.is_dir() if output else path.is_file()):
+    try:
+        path = path.resolve(strict=not output)
+    except (OSError, RuntimeError) as error:
+        raise ValueError("LOCAL_PATH") from error
+    if invalid(str(path)) or not (path.parent.is_dir() if output else path.is_file()):
         raise ValueError("LOCAL_PATH")
     return path
 
@@ -47,13 +48,13 @@ class Table(NamedTuple):
     filename: str = ""
 
     def fingerprint(self, db: duckdb.DuckDBPyConnection) -> tuple[int, str]:
-        digest = hashlib.sha256()
+        digest, count = hashlib.sha256(), 0
         def record(value: object) -> None:
             data = repr(value).encode()
             digest.update(len(data).to_bytes(8, "big") + data)
         record(self)  # ordered column names and DuckDB types apply to every row
-        rows = db.execute(f"SELECT {self.identity}, COLUMNS(*)::VARCHAR FROM {self.sql} ORDER BY 1")
-        count = 0
+        # Binary keys include nested UNION tags. Text retains distinctions normalized by sorting.
+        rows = db.execute(f"SELECT {self.identity}, create_sort_key(COLUMNS(*), 'ASC NULLS LAST'), COLUMNS(*)::VARCHAR FROM {self.sql} ORDER BY 1")
         while batch := rows.fetchmany(2048):
             for row in batch:
                 record((self.sql, self.filename, row))
@@ -89,21 +90,24 @@ def snapshot(args: Namespace) -> Iterator[Snapshot]:
                 db.execute(f'CREATE TEMP TABLE "{key}" AS SELECT * FROM read_parquet(?, file_row_number=true)', [str(file)])
             except duckdb.Error as error:
                 raise Fence("LOCAL_PARQUET") from error
-        db.execute("SET enable_external_access=false")
-        db.execute("BEGIN")
+        db.execute("SET enable_external_access=false; BEGIN; USE snap")
         tables: dict[str, Table] = {}
-        catalog = """SELECT database_name,lower(table_name),lower(column_name),data_type
-            FROM duckdb_columns() JOIN duckdb_tables() t USING(database_name,schema_name,table_name)
-            WHERE database_name IN ('snap','temp') AND schema_name='main' AND NOT t.internal
-            AND sql NOT ILIKE '%GENERATED ALWAYS%' ORDER BY column_index"""
-        for source, name, col, dtype in db.execute(catalog).fetchall():
+        catalog = db.execute("""SELECT database_name,lower(table_name),sql,
+            map(list(lower(column_name) ORDER BY column_index),list(data_type ORDER BY column_index))
+            FROM duckdb_columns() c LEFT JOIN duckdb_tables() t USING(database_name,schema_name,table_name)
+            WHERE database_name IN ('snap','temp') AND schema_name='main' AND NOT c.internal GROUP BY ALL""").fetchall()
+        if args.fact.lower().split(".")[0] not in {row[1] for row in catalog}:
+            raise ValueError("CONTRACT")
+        for source, name, ddl, columns in catalog:
             if (source == "temp") != (name in files):
                 raise Fence("SHADOW")
+            definition = (ddl or "").encode()
+            if not ddl or any(definition.startswith(b"GENERATED ALWAYS AS(", i) for i, _ in duckdb.tokenize(ddl)):
+                continue
             filename = files[name].name if name in files else ""
-            table = tables.setdefault(name, Table(f'"{source}".main."{name}"', {}, "file_row_number" if filename else "rowid", filename))
-            if col != "file_row_number" or not filename:
-                table.columns[col] = dtype
-        db.execute("USE snap")
+            if filename:
+                del columns["file_row_number"]
+            tables[name] = Table(f'"{source}".main."{name}"', columns, "file_row_number" if filename else "rowid", filename)
         yield Snapshot(db, (old, new), tables)
         if stamps() != before:
             raise ValueError("INPUT_CHANGED")

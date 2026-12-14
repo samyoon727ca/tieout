@@ -24,9 +24,9 @@ def test_v16_validation_only(case):
 
 
 def test_v16_reorder(case):
-    def capture():
+    def capture(name="orders"):
         with snapshot(case.args()) as snap:
-            return snap.tables["orders"].fingerprint(snap.db)
+            return snap.tables[name].fingerprint(snap.db)
 
     first = capture()
     assert first == capture()
@@ -38,6 +38,12 @@ def test_v16_reorder(case):
     assert capture() == first
     case.execute("alter table orders alter column quantity type bigint")
     assert capture() != first
+    case.execute("create table dim(v union(i int, s varchar)); insert into dim values (1), ('1')")
+    with snapshot(case.args()) as snap:
+        assert snap.db.execute("select v::varchar, union_tag(v) from dim order by rowid").fetchall() == [("1", "i"), ("1", "s")]
+    before = capture("dim")
+    case.execute("create or replace table dim as select * from dim order by rowid desc")
+    assert capture("dim") != before
 
 
 def test_v16_input_change(case):
@@ -92,6 +98,15 @@ def test_v19_parquet(case):
 def test_v19_remote_and_globs(case, bad):
     assert case.reject(2, db=bad) == "LOCAL_PATH\n"
     assert case.reject(2, "--parquet", "input=" + bad) == "LOCAL_PATH\n"
+
+
+def test_v19_symlink_loop(case):
+    loop = case.root / "loop"
+    loop.symlink_to(loop)
+    assert case.reject(2, db=loop) == "LOCAL_PATH\n"
+    case.new.unlink()
+    case.new.symlink_to(loop)
+    assert case.reject(2) == "LOCAL_PATH\n"
 
 
 def test_v19_subprocess_isolation():

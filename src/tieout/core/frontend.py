@@ -1,5 +1,6 @@
 import re
 from argparse import Namespace
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import sqlglot
@@ -8,8 +9,8 @@ from .snapshot import NAME, Fence, Snapshot
 
 INTEGER = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}
 ID = rf'(?:{NAME}|"{NAME}")'
-ALIAS = rf'(?:(?:as |(?!(?:left|inner|join|right|where|on|from|qualify|group|semi|anti|asof|natural|cross|full|positional) ))({ID}) )?'
-REF = rf'(?:({ID}) \. )?({ID}) '
+ALIAS = rf'(?:(?:as |(?!(?:left|inner|join|right|using|over|where|on|from|qualify|group|semi|anti|asof|natural|cross|full|positional) ))({ID}) )?'
+DECIMAL = r"DECIMAL\(\d+,\d+\)"
 
 class Source(NamedTuple):
     side: str
@@ -25,6 +26,7 @@ class Column(NamedTuple):
     alias: str
     name: str
     type: str
+    binding: str = ""  # Exposed CTE name, independent of base column lineage.
 
 class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
@@ -40,33 +42,36 @@ class Query:
         self.orders: dict[str, list[tuple[Column, str, str]]] = {}
         self.text, self.i = "", 0
         self.starts, self.ends = {0: 0}, {0: 0}
+        dialect = sqlglot.Dialect.get_or_raise("duckdb")
+        tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
         try:
-            for token in sqlglot.tokenize(sql, read="duckdb"):
+            tokens = tokenizer.tokenize(sql)
+            for token in tokens:
                 self.starts[len(self.text)] = token.start
                 self.text += " ".join(sql[token.start:token.end+1].lower().split()) + " "
                 self.ends[len(self.text)] = token.end+1
             self.starts[len(self.text)] = len(sql)
-            if self.take("with "):
-                while True:
-                    self.dimension(self.read(rf"({ID}) as \( ")[0].strip('"'))
-                    if not self.take(", "):
-                        break
+            for _ in self.items("with "):
+                self.dimension(self.read(rf"({ID}) as \( ")[0].strip('"'))
             self.select(True)
             self.outputs(args.by.lower(), args.measure.lower())
             self.take("; ")
             self.require(self.i == len(self.text), "TRAILING_SQL")
-            trees = sqlglot.parse(sql, read="duckdb")
+            trees = dialect.parser(error_message_context=len(sql)).parse(tokens, sql)
             self.require(len(trees) == 1 and isinstance(trees[0], sqlglot.exp.Select), "STATEMENT", 0)
             self.tree = trees[0]
             self.relations = {n for n, _ in self.scans.values()} - self.ctes.keys()
         except sqlglot.errors.SqlglotError as error:
-            raise Fence(f"{side}:1:1 PARSE") from error
+            details = error.errors if isinstance(error, sqlglot.ParseError) else []
+            line, col = self.location(len(details[0]["start_context"]) if details else tokenizer._start)
+            raise Fence(f"{side}:{line}:{col} PARSE") from error
+
+    def location(self, i: int) -> tuple[int, int]:
+        return self.sql.count("\n", 0, i) + 1, i - self.sql.rfind("\n", 0, i)
 
     def mark(self, kind: str, start: int) -> Source:
         begin, end = self.starts[start], self.ends[self.i]
-        def location(i: int) -> tuple[int, int]:
-            return self.sql.count("\n", 0, i) + 1, i - self.sql.rfind("\n", 0, i)
-        s = Source(self.side, kind, begin, end, *location(begin), *location(end))
+        s = Source(self.side, kind, begin, end, *self.location(begin), *self.location(end))
         self.sources.append(s)
         return s
 
@@ -82,6 +87,11 @@ class Query:
             return match
         return None
 
+    def items(self, prefix: str = "", separator: str = ", ") -> Iterator[int]:
+        while self.take(prefix):
+            yield self.i
+            prefix = separator
+
     def read(self, pattern: str) -> tuple[str, ...]:
         match = self.take(pattern)
         self.require(match is not None, "GRAMMAR")
@@ -89,13 +99,14 @@ class Query:
 
     def column(self, group: Column | None = None, by: str = "") -> Column:
         start = self.i
-        alias, name = (s.strip('"') for s in self.read(REF))
+        alias, name = (s.strip('"') for s in self.read(rf'(?:({ID}) \. )?({ID}) '))
         matches = [cols[name] for a, cols in self.scope.items() if (not alias or a == alias) and name in cols]
         if not matches and group and not alias and name == by:
             matches = [group]
         self.require(len(matches) == 1, "COLUMN", start)
         col = matches[0]
-        self.require(col.type in INTEGER | {"VARCHAR", "DATE", "BOOLEAN"} or col.type.startswith(("DECIMAL(", "TIMESTAMP")), "TYPE", start)
+        scalar = re.fullmatch(rf"{DECIMAL}|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", col.type)
+        self.require(col.type in INTEGER | {"VARCHAR", "DATE", "BOOLEAN"} or scalar is not None, "TYPE", start)
         self.refs[self.mark("column", start)] = col
         return col
 
@@ -103,13 +114,11 @@ class Query:
         start = self.i
         name, alias = (s.strip('"') for s in self.read(rf"({ID}) " + ALIAS))
         alias = alias or name
-        if fact and name != self.fact and self.fact not in self.snap.tables:
-            raise ValueError("CONTRACT")
         self.require((name == self.fact) == fact and alias not in self.scope, "SCAN", start)
         self.scans[self.mark("scan", start)] = name, alias
         if name in self.ctes:
             self.require(not cte, "CTE", start)
-            self.scope[alias] = {n: c._replace(alias=alias) for n, c in self.ctes[name].items()}
+            self.scope[alias] = {n: c._replace(alias=alias, binding=n) for n, c in self.ctes[name].items()}
             if name in self.partition:
                 self.deduped[alias] = self.partition[name]
         else:
@@ -138,20 +147,16 @@ class Query:
             self.require(a.alias == self.base and b.alias == dim and self.deduped.get(dim, b.name) == b.name, "JOIN_KEY", start)
             self.require(a.type == b.type or {a.type, b.type} <= INTEGER, "JOIN_TYPE", start)
             self.joins[self.mark("join", start)] = ("left" if self.text.startswith("left ", start) else "inner", a, b)
-        if self.take("where "):
-            while True:
-                start = self.i
-                col = self.column()
-                self.require(col.alias not in self.deduped, "DEDUPE_FILTER", start)
-                if not self.take("is (?:not )?null "):
-                    self.read("(?:=|<>|!=|<|>|<=|>=) ")
-                    if col.type in INTEGER or col.type.startswith("DECIMAL"):
-                        self.read(r"(?:- )?(?=[0-9.]{1,39} )[0-9]{1,38}(?:\.[0-9]+)? ")
-                    else:
-                        self.read("(?:true|false) " if col.type == "BOOLEAN" else "'(?:[^']|'')*' ")
-                self.mark("predicate", start)
-                if not self.take("and "):
-                    break
+        for start in self.items("where ", "and "):
+            col = self.column()
+            self.require(col.alias not in self.deduped, "DEDUPE_FILTER", start)
+            if not self.take("is (?:not )?null "):
+                self.read("(?:=|<>|!=|<|>|<=|>=) ")
+                if col.type in INTEGER or re.fullmatch(DECIMAL, col.type):
+                    self.read(r"(?:- )?(?=[0-9.]{1,39} )[0-9]{1,38}(?:\.[0-9]+)? ")
+                else:
+                    self.read("(?:true|false) " if col.type == "BOOLEAN" else "'(?:[^']|'')*' ")
+            self.mark("predicate", start)
 
     def dimension(self, name: str) -> None:
         self.select(False)
@@ -162,21 +167,18 @@ class Query:
             order = self.i
             self.read("order by ")
             self.orders[name] = []
-            while True:
+            for _ in self.items():
                 self.require(len(self.orders[name]) < 2, "ORDER")
                 col = self.column()
                 direction, nulls = self.read("(?:(asc|desc) )?(?:nulls (first|last) )?")
                 self.orders[name].append((col, direction or "asc", nulls or "last"))
-                if not self.take(", "):
-                    break
             self.mark("order", order)
             self.read(r"\) = 1 ")
             self.mark("qualify", start)
         self.read(r"\) ")
         resume, self.i = self.i, self.projection
         self.ctes[name] = {}
-        while True:
-            start = self.i
+        for start in self.items():
             if self.take(r"\* "):
                 self.require(not self.ctes[name], "STAR", start)
                 self.ctes[name].update(self.scope[self.base])
@@ -186,26 +188,23 @@ class Query:
                 self.require(key not in self.ctes[name], "CTE_COLUMN")
                 self.ctes[name][key] = col
             self.mark("projection", start)
-            if not self.take(", "):
-                break
         self.require(self.i == self.end, "PROJECTION")
         self.i = resume
 
     def outputs(self, by: str, measure: str) -> None:
         resume, self.i = self.i, self.projection
         self.family, group, names = "", None, True
-        for separator in ("", ", "):
-            self.read(separator)
-            start = self.i
+        for index, start in enumerate(self.items()):
+            self.require(index < 2, "OUTPUT", start)
             if match := self.take(r"(sum|count) \( "):
                 self.family = match[1]
                 if self.family != "count" or not self.take(r"\* "):
                     a = self.column()
                     if self.family == "sum":
-                        self.require(a.type in INTEGER or a.type.startswith("DECIMAL"), "MEASURE", start)
+                        self.require(a.type in INTEGER or bool(re.fullmatch(DECIMAL, a.type)), "MEASURE", start)
                         if self.take(r"\* "):
                             b = self.column()
-                            self.require(a.alias == self.base and b.alias != self.base and b.type.startswith("DECIMAL("), "PRODUCT", start)
+                            self.require(a.alias == self.base and b.alias != self.base and bool(re.fullmatch(DECIMAL, b.type)), "PRODUCT", start)
                             digits = {"TINYINT": 3, "SMALLINT": 5, "INTEGER": 10, "BIGINT": 19}.get(a.type, 39)
                             self.require(digits + int(b.type[8:].split(",")[0]) <= 38, "PRECISION", start)
                 self.read(r"\) ")
@@ -214,7 +213,7 @@ class Query:
             else:
                 group = self.column()
                 self.require(group.type == "VARCHAR", "GROUP_TYPE", start)
-                default, expected = self.text[start:self.i].split()[-1].strip('"'), by
+                default, expected = group.binding or group.name, by
             names &= (self.read(ALIAS)[0].strip('"') or default) == expected
             self.mark("projection", start)
         self.require(self.i == self.end and group is not None and bool(self.family), "OUTPUT")

@@ -30,9 +30,6 @@ def main() -> int:
             fingerprints = {n: snap.tables[n].fingerprint(snap.db) for n in sorted(old.relations | new.relations)}
         print("Validation only", VERSIONS, fingerprints)
         return 4
-    except Fence as error:
-        print(error, file=sys.stderr)
-        return 6
     except (ValueError, OSError, duckdb.Error) as error:
-        print(error if type(error) is ValueError else "INPUT", file=sys.stderr)
-        return 2
+        print(error if type(error) in (ValueError, Fence) else "INPUT", file=sys.stderr)
+        return 6 if isinstance(error, Fence) else 2
