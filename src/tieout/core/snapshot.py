@@ -3,15 +3,15 @@ import re
 from argparse import Namespace
 from collections.abc import Iterator
 from contextlib import contextmanager
+from importlib.metadata import version
 from pathlib import Path
 from typing import NamedTuple
 
 import duckdb
-import sqlglot
 
 from tieout import __version__
 
-VERSIONS = (__version__, duckdb.__version__, sqlglot.__version__)
+VERSIONS = (__version__, duckdb.__version__, version("sqlglot"))
 SETTINGS = ("autoinstall_known_extensions", "autoload_known_extensions", "allow_community_extensions")
 NAME = r"[A-Za-z_][A-Za-z_0-9]*"
 
