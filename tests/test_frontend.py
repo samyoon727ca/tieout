@@ -154,7 +154,10 @@ def test_v15_original_slices(case):
         assert refs == ["d.customer", "d.label", "d.price", "d.label"]
 
 @pytest.mark.parametrize("sql,measure", [
-    (DEDUPE, "revenue"), (AREA, "revenue"), (DEDUPE.replace("a.priority > 0", "a.updated >= '2024-02-29 12:30:00'"), "revenue"),
+    (DEDUPE.replace("e.label IS NOT NULL", "e.label IS NOT NULL AND e.priority = 1"), "revenue"),
+    (AREA, "revenue"),
+    (DEDUPE.replace("a.priority > 0", "a.updated >= '2024-02-29 12:30:00'")
+     .replace("e.label IS NOT NULL", "e.label IS NOT NULL AND e.priority = 1"), "revenue"),
     *((SIMPLE.replace("sum(amount)", expr), "revenue") for expr in ("count(*)", "count(amount)", 'sum("null")', 'sum(orders."null")')),
     *((SIMPLE.replace("group by", f"where amount < {value} group by"), "revenue") for value in ("9"*36 + ".99", "13." + "9"*28)),
     *((SIMPLE.replace("as revenue", f"AS {name}"), name) for name in ("as", "from", "value")),

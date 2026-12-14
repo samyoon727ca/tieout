@@ -45,17 +45,29 @@ priority = st.sampled_from([None, 1, 2])
 
 @st.composite
 def fixtures(draw):
+    mode = draw(st.sampled_from(["inner", "left", "required"]))
+    measure = draw(st.sampled_from(["amount", "count", "price", "product"]))
+    fanout = draw(st.booleans())
+    descending = draw(st.booleans())
+    group_on_fact = draw(st.booleans())
     facts = draw(st.lists(st.builds(Fact, key, key, cents, flag), max_size=6))
     candidates = draw(st.lists(st.builds(Candidate, key, label, priority, key, flag), max_size=8))
     gates = draw(st.lists(st.builds(Gate, key, flag, priority), max_size=5))
-    # Include a tied pair and ordinary fan-out even in the smallest fixtures.
+    # Include a tied pair, and vary whether the ordinary gate fans out.
     rank = draw(priority)
     candidates += [Candidate(1, None, rank, None, True), Candidate(1, draw(label), rank, 1, True)]
-    gates += [Gate(2, True, None), Gate(2, True, None)]
+    gates += [Gate(2, True, None)] * (2 if fanout else 1)
     facts += [Fact(1, 2, draw(cents), True), Fact(1, draw(key), draw(cents), True)]
-    return Fixture(facts, candidates, gates, draw(st.booleans()),
-                   draw(st.sampled_from(["inner", "left", "required"])),
-                   draw(st.sampled_from(["amount", "count", "price", "product"])), draw(st.booleans()))
+    return Fixture(facts, candidates, gates, descending, mode, measure, group_on_fact)
+
+
+def duplicate_gate(data):
+    keys = [g.key for g in data.gates if g.eligible and g.flag is None and g.key is not None]
+    return len(keys) != len(set(keys))
+
+
+def many_valued_lookup(data):
+    return data.mode != "required" and data.measure in ("price", "product") and duplicate_gate(data)
 
 
 def survivors(data):

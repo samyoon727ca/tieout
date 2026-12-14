@@ -1,14 +1,16 @@
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pytest
 from conftest import Case
-from hypothesis import given
-from tie_fixtures import expected_ties, fixtures
+from hypothesis import given, settings
+from tie_fixtures import duplicate_gate, expected_ties, fixtures, many_valued_lookup
 
 from tieout.core.frontend import Query
 from tieout.core.preflight import audit, prepare
-from tieout.core.snapshot import connect, snapshot
+from tieout.core.snapshot import Fence, connect, snapshot
 
 
 def load_rows(case, data):
@@ -48,24 +50,50 @@ def template(data):
     where o.eligible=true {predicate} group by {group}"""
 
 
-@given(fixtures())
-def test_generated_reachability(data):
-    expected = expected_ties(data)
-    with TemporaryDirectory() as root:
-        case = Case(Path(root))
-        load_rows(case, data)
-        with snapshot(case.args()) as snap:
-            query = Query(template(data), "old", snap, case.args())
-            snap.db.execute("SET threads=1")
-            ties = audit(query, prepare(query))
-            snap.db.execute("SET threads=4")
-            assert audit(query, prepare(query)) == ties
-    actual = {}
-    for tie in ties:
-        if tie.members[0][0] == "gates":
-            assert not tie.harmful
-            continue
-        key = int(tie.partition) if tie.partition is not None else None
-        assert key not in actual
-        actual[key] = (tuple(i for _, i in tie.members), tie.harmful, tie.affected, tie.exposure)
-    assert actual == expected
+def test_generated_reachability():
+    seen: Counter[str] = Counter()
+
+    @given(fixtures())
+    @settings(max_examples=160)
+    def check(data):
+        rejected = many_valued_lookup(data)
+        with TemporaryDirectory() as root:
+            case = Case(Path(root))
+            load_rows(case, data)
+            with snapshot(case.args()) as snap:
+                query = Query(template(data), "old", snap, case.args())
+                if rejected:
+                    for threads in (1, 4):
+                        snap.db.execute(f"SET threads={threads}")
+                        with pytest.raises(Fence, match=r"^old:6:5 MANY_VALUED_LOOKUP$"):
+                            prepare(query)
+                    seen["rejected"] += 1
+                    return
+                snap.db.execute("SET threads=1")
+                ties = audit(query, prepare(query))
+                snap.db.execute("SET threads=4")
+                assert audit(query, prepare(query)) == ties
+        actual = {}
+        for tie in ties:
+            if tie.members[0][0] == "gates":
+                assert not tie.harmful
+                continue
+            key = int(tie.partition) if tie.partition is not None else None
+            assert key not in actual
+            actual[key] = (tuple(i for _, i in tie.members), tie.harmful, tie.affected, tie.exposure)
+        assert actual == expected_ties(data)
+        seen["permitted"] += 1
+        if data.measure in ("price", "product"):
+            if data.mode == "required" and duplicate_gate(data):
+                seen["deduped_dim"] += 1
+            elif data.mode != "required":
+                seen["unique_ordinary_dim"] += 1
+        elif data.mode != "required" and duplicate_gate(data):
+            seen["fact_fanout"] += 1
+
+    check()
+    assert seen["permitted"] >= 100
+    assert seen["rejected"] > 0
+    assert seen["unique_ordinary_dim"] > 0
+    assert seen["deduped_dim"] > 0
+    assert seen["fact_fanout"] > 0

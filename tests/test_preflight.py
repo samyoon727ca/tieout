@@ -189,6 +189,46 @@ def test_v09_ordinary_fanout(case, expr):
     check(case, 4)
 
 
+def test_v09_second_ordinary_lookup_with_dimension_measure(case):
+    two_lookups = (
+        "SELECT o.region, SUM(p.price) AS revenue FROM orders o\n"
+        "JOIN addresses p ON p.customer=o.customer\n"
+        "JOIN addresses a ON a.customer=o.customer\n"
+        "WHERE p.priority=1 GROUP BY o.region"
+    )
+    with snapshot(case.args()) as snap:
+        assert snap.db.execute(two_lookups).fetchall() == [("a", 8)]
+    for expr in ("SUM(p.price)", "SUM(o.quantity * p.price)", "COUNT(p.label)"):
+        old = SIMPLE.replace("sum(amount)", "count(*)") if expr.startswith("COUNT") else SIMPLE
+        sql = two_lookups.replace("SUM(p.price)", expr)
+        case.queries(old, sql)
+        assert case.reject(6) == "new:3:1 MANY_VALUED_LOOKUP\n"
+        case.queries(old, sql.replace("\nJOIN addresses a", "\nLEFT JOIN addresses a"))
+        assert case.reject(6) == "new:3:1 MANY_VALUED_LOOKUP\n"
+        case.queries(old, sql.replace("WHERE p.priority=1", "WHERE p.priority=1 AND a.priority=2"))
+        check(case, 4)
+
+    for expr in ("SUM(o.amount)", "COUNT(*)", "COUNT(o.amount)"):
+        old = SIMPLE.replace("sum(amount)", "count(*)") if expr.startswith("COUNT") else SIMPLE
+        case.queries(old, two_lookups.replace("SUM(p.price)", expr))
+        check(case, 4)
+
+    # Deduped joins remain exempt, while any ordinary join under a dimension measure is checked.
+    deduped_and_ordinary = WINDOW.replace("sum(o.amount)", "sum(d.price)").replace(
+        "group by", "join addresses a on a.customer = o.customer\ngroup by"
+    )
+    case.queries(SIMPLE, deduped_and_ordinary)
+    assert case.reject(6) == "new:5:1 MANY_VALUED_LOOKUP\n"
+    case.queries(SIMPLE, deduped_and_ordinary.replace("\ngroup by", " where a.priority = 1\ngroup by"))
+    assert "Active harmful tie" in check(case, 3)
+
+    ordinary_and_deduped = WINDOW.replace("d.place as region, sum(o.amount)", "o.region, sum(p.price)").replace(
+        "group by d.place", "join addresses p on p.customer = o.customer where p.priority = 1 group by o.region"
+    )
+    case.queries(SIMPLE, ordinary_and_deduped)
+    assert "Harmless winner class" in check(case, 4)
+
+
 @pytest.mark.parametrize("collation", ["NOCASE", "NOACCENT", "NFC", "POSIX", "C"])
 def test_v09_collated_join_keys_rejected(case, collation):
     case.execute(f"""

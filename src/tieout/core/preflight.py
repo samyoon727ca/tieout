@@ -65,6 +65,7 @@ def where(predicates: list[Predicate], qualified: bool = True) -> str:
 def prepare(query: Query) -> list[Lookup]:
     """Keep physical columns and identity under each occurrence's root alias."""
     lookups = []
+    dim_measure = any(c.alias != query.base for c in query.measure)
     for join, (kind, fact_key, key) in query.joins.items():
         name = query.names[key.alias]
         relation, filters = query.inputs.get(name, (name, []))
@@ -73,7 +74,7 @@ def prepare(query: Query) -> list[Lookup]:
         sql = f'(SELECT *{identity} FROM {table.sql}{where(filters, False)}) AS "{key.alias}"'
         lookup = Lookup(join, kind, fact_key, key, relation, sql, query.qualifies.get(name))
         lookups.append(lookup)
-        if lookup.qualify or not any(c.alias == key.alias for c in query.measure):
+        if lookup.qualify or not dim_measure:
             continue
         # Root predicates on this dimension restrict eligible matches. Do not
         # push them below a LEFT join when computing fact survival.
