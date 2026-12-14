@@ -3,6 +3,7 @@ from argparse import Namespace
 from collections.abc import Iterator
 from typing import NamedTuple
 
+import duckdb
 import sqlglot
 
 from .snapshot import NAME, Fence, Snapshot
@@ -27,6 +28,10 @@ class Column(NamedTuple):
     type: str
     binding: str = ""  # Exposed CTE name, independent of base column lineage.
 
+class Predicate(NamedTuple):
+    column: Column
+    test: str
+
 class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
     def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace):
@@ -37,9 +42,12 @@ class Query:
         self.refs: dict[Source, Column] = {}
         self.scans: dict[Source, tuple[str, str]] = {}
         self.ctes: dict[str, dict[str, Column]] = {}
+        self.inputs: dict[str, tuple[str, list[Predicate]]] = {}
+        self.qualifies: dict[str, Source] = {}
         self.joins: dict[Source, tuple[str, Column, Column]] = {}
         self.partition: dict[str, str] = {}
         self.orders: dict[str, list[tuple[Column, str, str]]] = {}
+        self.plain_text: set[tuple[str, str]] = set()
         self.text, self.i, self.starts, self.ends = "", 0, {0: 0}, {0: 0}
         dialect = sqlglot.Dialect.get_or_raise("duckdb")
         tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
@@ -110,6 +118,19 @@ class Query:
         self.require(len(matches) == 1, "COLUMN", start)
         self.refs[self.mark("column", start)] = col = matches[0]
         self.require(col.type in INTEGER or bool(re.fullmatch(rf"{DECIMAL}|VARCHAR|DATE|BOOLEAN|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", col.type)), "TYPE", start)
+        if col.type == "VARCHAR":
+            relation = self.names[col.alias]
+            relation = self.inputs[relation][0] if relation in self.ctes else relation
+            key = (relation, col.name)
+            if key not in self.plain_text:
+                try:
+                    self.snap.db.execute(
+                        f'SELECT "{col.name}" = (\'\' COLLATE POSIX), "{col.name}" = (\'\' COLLATE C) '
+                        f"FROM {self.snap.tables[relation].sql} LIMIT 0"
+                    )
+                except (duckdb.BinderException, duckdb.CatalogException):
+                    self.require(False, "COLLATION", start)
+                self.plain_text.add(key)
         return col
 
     def scan(self, fact: bool = False, cte: bool = False) -> str:
@@ -117,6 +138,7 @@ class Query:
         alias = self.alias(table=True) or name
         self.require((name == self.fact) == fact and alias not in self.scope, "SCAN", start)
         self.scans[self.mark("scan", start)] = name, alias
+        self.names[alias] = name
         if name in self.ctes:
             self.require(not cte, "CTE", start)
             self.scope[alias] = {n: c._replace(alias=alias, binding=n) for n, c in self.ctes[name].items()}
@@ -130,6 +152,8 @@ class Query:
         return alias
 
     def select(self, root: bool) -> None:
+        self.names: dict[str, str] = {}
+        self.predicates: list[Predicate] = []
         self.scope: dict[str, dict[str, Column]] = {}
         self.deduped: dict[str, str] = {}
         self.read("select ")
@@ -149,6 +173,8 @@ class Query:
         for start in self.items("where ", "and "):
             col = self.column()
             self.require(col.alias not in self.deduped, "DEDUPE_FILTER", start)
+            test = self.i
+            suffix = ""
             if not self.take("is (?:not )?null "):
                 self.read("(?:=|<>|!=|<|>|<=|>=) ")
                 literal, decimal = self.i, re.fullmatch(DECIMAL, col.type)
@@ -156,16 +182,22 @@ class Query:
                     whole, fraction = self.read(r"(?:- )?(?=[0-9.]{1,39} )([0-9]{1,38})(?:\.([0-9]+))? ")
                     precision, scale = map(int, decimal.groups()) if decimal else (INTEGER[col.type] if fraction else 0, 0)
                     self.require(max(precision - scale, len(whole.lstrip("0"))) + max(scale, len(fraction)) <= 38, "PRECISION", literal)
+                elif col.type == "BOOLEAN":
+                    self.read("(?:true|false) ")
                 else:
-                    self.read("(?:true|false) " if col.type == "BOOLEAN" else "'(?:[^']|'')*' ")
+                    self.read("'(?:[^']|'')*' ")
+                    # Normalized tokens lose case and whitespace inside strings.
+                    value = self.sql[self.starts[literal]+1:self.ends[self.i]-1].replace("''", "'")
+                    suffix = self.text[test:literal] + "'" + value.replace("'", "''") + "'"
                     if col.type == "DATE" or col.type.startswith("TIMESTAMP"):
-                        value = self.sql[self.starts[literal]+1:self.ends[self.i]-1].replace("''", "'")
                         valid = self.snap.db.execute(f"SELECT isfinite(TRY_CAST(? AS {col.type}))", [value]).fetchone()
                         self.require(valid == (True,), "TEMPORAL_LITERAL", literal)
+            self.predicates.append(Predicate(col, suffix or self.text[test:self.i].strip()))
             self.mark("predicate", start)
 
     def dimension(self, name: str, at: int) -> None:
         self.select(False)
+        self.inputs[name] = self.names[self.base], self.predicates
         self.require(name != self.fact and name not in self.ctes and all(n != name for n, _ in self.scans.values()), "CTE", at)
         if qualify := self.take(r"qualify row_number \( \) over \( partition by "):
             self.partition[name] = self.column().name
@@ -178,7 +210,7 @@ class Query:
                 self.orders[name].append((col, direction or "asc", nulls or "last"))
             self.mark("order", order)
             self.read(r"\) = 1 ")
-            self.mark("qualify", qualify.start())
+            self.qualifies[name] = self.mark("qualify", qualify.start())
         self.read(r"\) ")
         resume, self.i, self.ctes[name] = self.i, self.projection, {}
         for start in self.items():
@@ -195,6 +227,7 @@ class Query:
         self.i = resume
 
     def outputs(self, by: str, measure: str) -> None:
+        self.measure: list[Column] = []
         resume, self.i = self.i, self.projection
         self.family, group, group_alias, names = "", None, "", True
         for index, start in enumerate(self.items()):
@@ -203,17 +236,19 @@ class Query:
                 self.family = match[1]
                 if self.family != "count" or not self.take(r"\* "):
                     a = self.column()
+                    self.measure.append(a)
                     if self.family == "sum":
                         self.require(a.type in INTEGER or bool(re.fullmatch(DECIMAL, a.type)), "MEASURE", start)
                         if self.take(r"\* "):
                             b = self.column()
+                            self.measure.append(b)
                             self.require(a.alias == self.base and b.alias != self.base and bool(re.fullmatch(DECIMAL, b.type)), "PRODUCT", start)
                             self.require(INTEGER.get(a.type, 39) + int(b.type[8:].split(",")[0]) <= 38, "PRECISION", start)
                 self.read(r"\) ")
                 self.mark("expression", start)
                 names &= self.alias() == measure
             else:
-                group = self.column()
+                self.group = group = self.column()
                 self.require(group.type == "VARCHAR", "GROUP_TYPE", start)
                 group_alias = self.alias() or group.binding or group.name
                 names &= group_alias == by
