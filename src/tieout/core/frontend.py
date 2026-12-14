@@ -35,7 +35,8 @@ class Predicate(NamedTuple):
 class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
     def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace):
-        self.sql, self.side, self.snap, self.fact = sql, side, snap, args.fact.lower().split(".")[0]
+        self.sql, self.side, self.snap = sql, side, snap
+        self.fact, self.fact_key = args.fact.lower().split(".")
         self.keywords = dict(snap.db.execute("SELECT keyword_name, keyword_category FROM duckdb_keywords()").fetchall())
         self.alias_id = rf"(?!(?:{'|'.join(k for k, c in self.keywords.items() if c in ('reserved','type_function'))}) )({ID}) "
         self.sources: list[Source] = []
@@ -228,11 +229,13 @@ class Query:
 
     def outputs(self, by: str, measure: str) -> None:
         self.measure: list[Column] = []
+        self.group_index = self.measure_index = 0
         resume, self.i = self.i, self.projection
         self.family, group, group_alias, names = "", None, "", True
         for index, start in enumerate(self.items()):
             self.require(index < 2, "OUTPUT", start)
             if match := self.take(r"(sum|count) \( "):
+                self.measure_index = index
                 self.family = match[1]
                 if self.family != "count" or not self.take(r"\* "):
                     a = self.column()
@@ -248,6 +251,7 @@ class Query:
                 self.mark("expression", start)
                 names &= self.alias() == measure
             else:
+                self.group_index = index
                 self.group = group = self.column()
                 self.require(group.type == "VARCHAR", "GROUP_TYPE", start)
                 group_alias = self.alias() or group.binding or group.name

@@ -17,7 +17,7 @@ def test_v16_validation_only(case):
     original = [p.read_bytes() for p in files]
     run = case.cli("--unit", "$")
     assert run.returncode == 4, run.stderr
-    assert not run.stderr and run.stdout.startswith("Validation only ")
+    assert not run.stderr and run.stdout.startswith("Phase 1 summary (")
     assert VERSIONS == (tieout.__version__, duckdb.__version__, sqlglot.__version__)
     assert str(VERSIONS) in run.stdout and "'orders': (2," in run.stdout
     assert [p.read_bytes() for p in files] == original and not case.out.exists()
