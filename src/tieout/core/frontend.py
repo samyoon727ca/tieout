@@ -9,7 +9,6 @@ from .snapshot import NAME, Fence, Snapshot
 
 INTEGER = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}
 ID = rf'(?:{NAME}|"{NAME}")'
-ALIAS = rf'(?:(?:as |(?!(?:left|inner|join|right|using|over|where|on|from|qualify|group|semi|anti|asof|natural|cross|full|positional) ))({ID}) )?'
 DECIMAL = r"DECIMAL\(\d+,\d+\)"
 
 class Source(NamedTuple):
@@ -31,8 +30,9 @@ class Column(NamedTuple):
 class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
     def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace):
-        self.sql, self.side, self.snap = sql, side, snap
-        self.fact = args.fact.lower().split(".")[0]
+        self.sql, self.side, self.snap, self.fact = sql, side, snap, args.fact.lower().split(".")[0]
+        keywords = snap.db.execute("SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category IN ('reserved','type_function')").fetchall()
+        self.alias_id = rf"(?!(?:{'|'.join(k for k, in keywords)}) )({ID}) "
         self.sources: list[Source] = []
         self.refs: dict[Source, Column] = {}
         self.scans: dict[Source, tuple[str, str]] = {}
@@ -40,8 +40,7 @@ class Query:
         self.joins: dict[Source, tuple[str, Column, Column]] = {}
         self.partition: dict[str, str] = {}
         self.orders: dict[str, list[tuple[Column, str, str]]] = {}
-        self.text, self.i = "", 0
-        self.starts, self.ends = {0: 0}, {0: 0}
+        self.text, self.i, self.starts, self.ends = "", 0, {0: 0}, {0: 0}
         dialect = sqlglot.Dialect.get_or_raise("duckdb")
         tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
         try:
@@ -52,7 +51,7 @@ class Query:
                 self.ends[len(self.text)] = token.end+1
             self.starts[len(self.text)] = len(sql)
             for _ in self.items("with "):
-                self.dimension(self.read(rf"({ID}) as \( ")[0].strip('"'))
+                self.dimension(self.read(self.alias_id + r"as \( ")[0].strip('"'))
             self.select(True)
             self.outputs(args.by.lower(), args.measure.lower())
             self.take("; ")
@@ -81,8 +80,7 @@ class Query:
             raise Fence(f"{s.side}:{s.line}:{s.column} {code}")
 
     def take(self, pattern: str) -> re.Match[str] | None:
-        match = re.compile(pattern).match(self.text, self.i)
-        if match and match.end() in self.starts:
+        if (match := re.compile(pattern).match(self.text, self.i)) and match.end() in self.starts:
             self.i = match.end()
             return match
         return None
@@ -92,16 +90,19 @@ class Query:
             yield self.i
             prefix = separator
 
-    def read(self, pattern: str) -> tuple[str, ...]:
-        match = self.take(pattern)
-        self.require(match is not None, "GRAMMAR")
+    def read(self, pattern: str, code: str = "GRAMMAR") -> tuple[str, ...]:
+        self.require((match := self.take(pattern)) is not None, code)
         return match.groups("") if match else ()
 
-    def column(self, group: Column | None = None, by: str = "") -> Column:
+    def alias(self) -> str:
+        pattern = self.alias_id if self.take("as ") else rf"(?:(?!over ){self.alias_id})?"
+        return self.read(pattern, "PARSE")[0].strip('"')
+
+    def column(self, group: Column | None = None, group_alias: str = "") -> Column:
         start = self.i
         alias, name = (s.strip('"') for s in self.read(rf'(?:({ID}) \. )?({ID}) '))
         matches = [cols[name] for a, cols in self.scope.items() if (not alias or a == alias) and name in cols]
-        if not matches and group and not alias and name == by:
+        if not matches and group and not alias and name == group_alias:
             matches = [group]
         self.require(len(matches) == 1, "COLUMN", start)
         col = matches[0]
@@ -112,8 +113,8 @@ class Query:
 
     def scan(self, fact: bool = False, cte: bool = False) -> str:
         start = self.i
-        name, alias = (s.strip('"') for s in self.read(rf"({ID}) " + ALIAS))
-        alias = alias or name
+        name = self.read(rf"({ID}) ")[0].strip('"')
+        alias = self.alias() or name
         self.require((name == self.fact) == fact and alias not in self.scope, "SCAN", start)
         self.scans[self.mark("scan", start)] = name, alias
         if name in self.ctes:
@@ -132,8 +133,7 @@ class Query:
         self.scope: dict[str, dict[str, Column]] = {}
         self.deduped: dict[str, str] = {}
         self.read("select ")
-        self.projection = self.i
-        self.end = self.projection + len(self.read(r"((?:[^ ]+ )*?)from ")[0])
+        self.projection, self.end = self.i, self.i + len(self.read(r"((?:[^ ]+ )*?)from ")[0])
         self.base = self.scan(root, not root)
         while root and (join := self.take(r"(?:left (?:outer )?|inner )?join ")):
             start = join.start()
@@ -184,7 +184,7 @@ class Query:
                 self.ctes[name].update(self.scope[self.base])
             else:
                 col = self.column()
-                key = self.read(ALIAS)[0].strip('"') or col.name
+                key = self.alias() or col.name
                 self.require(key not in self.ctes[name], "CTE_COLUMN")
                 self.ctes[name][key] = col
             self.mark("projection", start)
@@ -193,7 +193,7 @@ class Query:
 
     def outputs(self, by: str, measure: str) -> None:
         resume, self.i = self.i, self.projection
-        self.family, group, names = "", None, True
+        self.family, group, group_alias, names = "", None, "", True
         for index, start in enumerate(self.items()):
             self.require(index < 2, "OUTPUT", start)
             if match := self.take(r"(sum|count) \( "):
@@ -209,16 +209,16 @@ class Query:
                             self.require(digits + int(b.type[8:].split(",")[0]) <= 38, "PRECISION", start)
                 self.read(r"\) ")
                 self.mark("expression", start)
-                default, expected = "", measure
+                names &= self.alias() == measure
             else:
                 group = self.column()
                 self.require(group.type == "VARCHAR", "GROUP_TYPE", start)
-                default, expected = group.binding or group.name, by
-            names &= (self.read(ALIAS)[0].strip('"') or default) == expected
+                group_alias = self.alias() or group.binding or group.name
+                names &= group_alias == by
             self.mark("projection", start)
         self.require(self.i == self.end and group is not None and bool(self.family), "OUTPUT")
         self.i = resume
         self.read("group by ")
-        self.require(self.column(group, by) == group, "GROUP", resume)
+        self.require(self.column(group, group_alias) == group, "GROUP", resume)
         if not names:
             raise ValueError("OUTPUT_NAME")

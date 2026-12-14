@@ -4,8 +4,9 @@ import sqlglot
 from conftest import SIMPLE
 
 from tieout.core.frontend import Column, Query
-from tieout.core.snapshot import Fence, snapshot
+from tieout.core.snapshot import snapshot
 
+AREA = "select o.region as area, sum(o.amount) as revenue from orders o group by area"
 DEDUPE = """-- SQL source, including original capitalization
 WITH latest AS (
   SELECT * FROM addresses AS a WHERE a.priority > 0
@@ -83,7 +84,11 @@ def test_v14_tail(case, suffix):
     ("4:3 GRAMMAR", DEDUPE.replace("ROW_NUMBER", "RANK")),
     ("5:78 ORDER", DEDUPE.replace("a.priority\n", "a.priority, a.customer\n")),
     ("5:77 GRAMMAR", DEDUPE.replace("a.priority\n", "a.priority + 1\n")),
-    ("13:1 GRAMMAR", DEDUPE.replace("GROUP BY", "JOIN addresses q ON q.customer = o.id GROUP BY")),
+    ("12:1 JOIN_LIMIT", DEDUPE.replace("\nWHERE", "\nJOIN addresses q ON q.customer = o.id\nWHERE")),
+    ("13:1 GROUP", DEDUPE.replace("GROUP BY d.label", "GROUP BY region")),
+    ("8:44 COLUMN", DEDUPE.replace("d.price", "d.missing")),
+    *(("1:54 PARSE", SIMPLE.replace("orders", f"orders as {word}"))
+      for word in ("from", "where", "group", "order", "having", "union", "limit", "join")),
     ("2:6 PARSE", SIMPLE.replace("orders", "orders\n  as select")),
     ("12:27 PARSE", DEDUPE.replace("AND o.id > 0", "AND o.id > 'broken")),
 ])
@@ -95,6 +100,9 @@ def test_v14_grammar(case, expected, query):
 def test_v14_new_parse_error(case):
     case.queries(SIMPLE, SIMPLE.replace("group by", "\r\nwhere region = 'unfinished\r\ngroup by"))
     assert case.reject(6) == "new:2:16 PARSE\n"
+    case.execute('alter table orders add column "select" int')
+    case.queries(SIMPLE, SIMPLE.replace("group by", "\n  where select = 0 group by"))
+    assert case.reject(6) == "new:2:9 PARSE\n"
 
 
 @pytest.mark.parametrize("dtype", ["decimal(12,2)[]", "decimal(12,2)[2]", "timestamp[]"])
@@ -149,18 +157,15 @@ def test_v15_original_slices(case):
 
 
 @pytest.mark.parametrize("sql", [
-    DEDUPE,
-    SIMPLE.replace("sum(amount)", "count(*)"),
-    SIMPLE.replace("sum(amount)", "count(amount)"),
-    'select SUM("amount") revenue, "region" from "orders" where id >= -2 group by region',
+    DEDUPE, AREA, SIMPLE.replace("sum(amount)", "count(*)"), SIMPLE.replace("sum(amount)", "count(amount)"),
+    'select SUM("amount") revenue, "region" from "orders" as "from" where id >= -2 group by region',
     """with dim as (select customer k, label as place from addresses where label <> 'X')
        select d.place as region, sum(o.amount) revenue from orders o
        inner join dim d on d.k = o.customer group by d.place""",
-    "select o.region as area, sum(o.amount) revenue from orders o group by area",
 ])
 def test_supported_queries_bind_in_duckdb(case, sql):
     args = case.args()
-    if " as area" in sql:
+    if sql == AREA:
         args.by = "area"
     with snapshot(args) as snap:
         query = Query(sql, "old", snap, args)
@@ -168,15 +173,16 @@ def test_supported_queries_bind_in_duckdb(case, sql):
 
 
 def test_contracts(case):
-    assert case.reject(2, fact="absent.id") == "CONTRACT\n"
-    assert case.reject(2, fact="orders.missing") == "CONTRACT\n"
-    assert case.reject(2, fact="orders.amount") == "CONTRACT\n"
-    assert case.reject(2, fact="orders.id;") == "CONTRACT\n"
+    for fact in ("absent.id", "orders.missing", "orders.amount", "orders.id;"):
+        assert case.reject(2, fact=fact) == "CONTRACT\n"
     assert case.reject(2, "--evidence-budget", "-1") == "CONTRACT\n"
     case.queries(SIMPLE, SIMPLE.replace("sum(amount)", "count(*)"))
     assert case.reject(2) == "CONTRACT\n"
-    case.queries(SIMPLE, SIMPLE.replace("revenue", "sales"))
-    assert case.reject(2) == "OUTPUT_NAME\n"
+    for sql in (SIMPLE.replace("revenue", "sales"), AREA):
+        case.queries(SIMPLE, sql)
+        assert case.reject(2) == "OUTPUT_NAME\n"
+    case.queries(AREA.replace("area", "missing"), AREA.replace("by area", "by missing"))
+    assert case.reject(6, "--by", "missing") == "new:1:74 COLUMN\n"
     case.queries(SIMPLE.replace("orders", "absent"), SIMPLE)
     assert case.reject(2, fact="absent.id") == "CONTRACT\n"
 
@@ -195,12 +201,6 @@ def test_catalog(case, ddl, reason):
 def test_default_text(case):
     case.execute("alter table orders add note varchar default 'GENERATED ALWAYS AS('")
     assert case.cli().returncode == 4
-
-
-def test_star_projection_resolution(case):
-    args = case.args()
-    with snapshot(args) as snap, pytest.raises(Fence, match="COLUMN"):
-        Query(DEDUPE.replace("d.price", "d.missing"), "old", snap, args)
 
 
 def test_v14_product_precision(case):
