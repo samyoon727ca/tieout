@@ -64,7 +64,7 @@ def test_v19_offline(case):
     with snapshot(case.args()) as snap:
         verify(snap.db)
         assert snap.db.execute("select current_setting('enable_external_access')").fetchone() == (False,)
-        assert snap.db.execute("select read_only from duckdb_databases() where database_name='snap'").fetchone() == (True,)
+        assert snap.db.execute("select readonly from duckdb_databases() where database_name='snap'").fetchone() == (True,)
         with pytest.raises(duckdb.Error):
             snap.db.execute("select * from read_csv(?)", [str(case.old)])
 
