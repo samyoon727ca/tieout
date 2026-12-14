@@ -61,20 +61,18 @@ def test_v14_tail(case, suffix):
     assert not (case.root / "leak.csv").exists()
 
 @pytest.mark.parametrize("expected,query", [
-    ("1:44 SCAN", SIMPLE.replace("orders", "read_parquet('https://example.invalid/data.parquet')")),
-    ("1:44 GRAMMAR", SIMPLE.replace("orders", "'/tmp/other.parquet'")),
-    ("1:44 SCAN", SIMPLE.replace("orders", "other.main.orders")),
-    ("1:44 GRAMMAR", SIMPLE.replace("orders", "(select * from orders)")),
+    *(("1:44 SCAN", SIMPLE.replace("orders", src)) for src in ("read_parquet('https://example.invalid/data.parquet')", "other.main.orders")),
+    *(("1:44 GRAMMAR", SIMPLE.replace("orders", src)) for src in ("'/tmp/other.parquet'", "(select * from orders)")),
     ("1:51 GRAMMAR", SIMPLE.replace("orders", "orders using sample 2")),
     ("1:8 COLUMN", SIMPLE.replace("select", "select distinct on (region)")),
-    ("1:28 PARSE", SIMPLE.replace("as revenue", "value")),
-    ("1:15 PARSE", SIMPLE.replace("region,", "region Key,")),
+    ("1:28 PARSE", SIMPLE.replace("as revenue", "value")), ("1:15 PARSE", SIMPLE.replace("region,", "region Key,")),
     ("3:26 PARSE", DEDUPE.replace("SELECT *", "SELECT customer, label value, price")),
     ("3:50 TEMPORAL_LITERAL", DEDUPE.replace("a.priority > 0", "a.updated = 'not a date'")),
     ("1:16 GROUP_TYPE", SIMPLE.replace("region,", "region, id,")),
     ("1:57 TYPE", SIMPLE.replace("group by", "where bad <> 'NaN' group by")),
     ("1:62 GRAMMAR", SIMPLE.replace("group by", "where id > 1e3 group by")),
-    ("1:66 PRECISION", SIMPLE.replace("group by", f"where amount = {'9'*38} group by")),
+    *(("1:66 PRECISION", SIMPLE.replace("group by", f"where amount = {value} group by"))
+      for value in ("9"*38, "1." + "9"*37, "1." + "9"*29)),
     ("1:64 GRAMMAR", SIMPLE.replace("group by", "where id > 0 or id is null group by")),
     ("1:60 GRAMMAR", SIMPLE.replace("group by", "where id in (select id from orders) group by")),
     ("1:6 GRAMMAR", "with recursive x as (select * from addresses) " + SIMPLE),
@@ -160,20 +158,22 @@ def test_v15_original_slices(case):
             "d.customer", "d.label", "d.price", "d.label",
         ]
 
-@pytest.mark.parametrize("sql", [
-    DEDUPE, AREA, SIMPLE.replace("sum(amount)", "count(*)"), SIMPLE.replace("sum(amount)", "count(amount)"),
-    DEDUPE.replace("a.priority > 0", "a.updated >= '2024-02-29 12:30:00'"),
-    SIMPLE.replace("group by", f"where amount < {'9'*36}.99 group by"),
-    *(SIMPLE.replace("as revenue", alias) for alias in ("AS from", 'AS "from"', "AS value", '"value"')),
-    'select SUM("amount") revenue, "region" from "orders" as "from" where id >= -2 group by region',
-    """with dim as (select customer k, label as place from addresses where label <> 'X')
+@pytest.mark.parametrize("sql,measure", [
+    (DEDUPE, "revenue"), (AREA, "revenue"), (DEDUPE.replace("a.priority > 0", "a.updated >= '2024-02-29 12:30:00'"), "revenue"),
+    *((SIMPLE.replace("sum(amount)", expr), "revenue") for expr in ("count(*)", "count(amount)")),
+    *((SIMPLE.replace("group by", f"where amount < {value} group by"), "revenue") for value in ("9"*36 + ".99", "13." + "9"*28)),
+    *((SIMPLE.replace("as revenue", f"AS {name}"), name) for name in ("as", "from", "value")),
+    (SIMPLE.replace("as revenue", 'AS "from"'), "from"), (SIMPLE.replace("as revenue", '"value"'), "value"),
+    ('select SUM("amount") revenue, "region" from "orders" as "from" where id >= -2 group by region', "revenue"),
+    ("""with dim as (select customer k, label as place from addresses where label <> 'X')
        select d.place as region, sum(o.amount) revenue from orders o
-       inner join dim d on d.k = o.customer group by d.place""",
+       inner join dim d on d.k = o.customer group by d.place""", "revenue"),
 ])
-def test_supported_queries_bind_in_duckdb(case, sql):
+def test_supported_queries_bind_in_duckdb(case, sql, measure):
     args = case.args()
-    args.by = "area" if sql == AREA else "region"
-    args.measure = next(name for name in ("revenue", "value", "from") if name in sql)
+    args.by, args.measure = "area" if sql == AREA else "region", measure
+    case.queries(sql, sql)
+    assert case.cli("--by", args.by, "--measure", measure).returncode == 4
     with snapshot(args) as snap:
         query = Query(sql, "old", snap, args)
         assert snap.db.execute(query.sql).fetchall()

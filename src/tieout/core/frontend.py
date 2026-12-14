@@ -9,7 +9,7 @@ from .snapshot import NAME, Fence, Snapshot
 
 INTEGER = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}
 ID = rf'(?:{NAME}|"{NAME}")'
-DECIMAL = r"DECIMAL\(\d+,(\d+)\)"
+DECIMAL = r"DECIMAL\((\d+),(\d+)\)"
 
 class Source(NamedTuple):
     side: str
@@ -134,11 +134,10 @@ class Query:
         self.scope: dict[str, dict[str, Column]] = {}
         self.deduped: dict[str, str] = {}
         self.read("select ")
-        self.projection, self.end = self.i, self.i + len(self.read(r"((?:[^ ]+ )*?)(?<!\bas )from ")[0])
+        self.projection, self.end = self.i, self.i + len(self.read(rf"((?>as {ID} |[^ ]+ )*?)from ")[0])
         self.base = self.scan(root, not root)
         while root and (join := self.take(r"(?:left (?:outer )?|inner )?join ")):
-            start = join.start()
-            self.require(len(self.scope) <= 2, "JOIN_LIMIT", start)
+            self.require(len(self.scope) <= 2, "JOIN_LIMIT", start := join.start())
             dim = self.scan()
             self.read("on ")
             a = self.column()
@@ -155,8 +154,9 @@ class Query:
                 self.read("(?:=|<>|!=|<|>|<=|>=) ")
                 literal, decimal = self.i, re.fullmatch(DECIMAL, col.type)
                 if col.type in INTEGER or decimal:
-                    whole, = self.read(r"(?:- )?(?=[0-9.]{1,39} )([0-9]{1,38})(?:\.[0-9]+)? ")
-                    self.require(not decimal or len(whole.lstrip("0")) + int(decimal[1]) <= 38, "PRECISION", literal)
+                    whole, fraction = self.read(r"(?:- )?(?=[0-9.]{1,39} )([0-9]{1,38})(?:\.([0-9]+))? ")
+                    precision, scale = map(int, decimal.groups()) if decimal else (0, 0)
+                    self.require(max(precision - scale, len(whole.lstrip("0"))) + max(scale, len(fraction)) <= 38, "PRECISION", literal)
                 else:
                     self.read("(?:true|false) " if col.type == "BOOLEAN" else "'(?:[^']|'')*' ")
                     if col.type == "DATE" or col.type.startswith("TIMESTAMP"):
