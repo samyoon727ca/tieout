@@ -16,11 +16,14 @@ jobs:
   test:
     # Private repos: setting the CI_RUNS_ON variable to foreman-ci runs this on Foreman's host (docs/local-ci.md).
     runs-on: ${{ vars.CI_RUNS_ON || 'ubuntu-latest' }}
+    strategy:
+      matrix: {python: ["3.11", "3.12"]}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade pip pytest
-      - run: python -m pip install -e .
-      - run: pytest -q
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --upgrade pip setuptools wheel '.[test]'
+      - run: python -m pip install --no-index --no-build-isolation --no-deps .
+      - run: ruff check && mypy
+      - run: sudo unshare --net --setgid="$(id -g)" --setuid="$(id -u)" env PATH="$PATH" GITHUB_ACTIONS=true pytest -q

@@ -1,0 +1,101 @@
+import os
+import subprocess
+import sys
+
+import duckdb
+import pytest
+import sqlglot
+from conftest import SIMPLE
+
+import tieout
+from tieout.core.snapshot import VERSIONS, connect, snapshot
+
+
+def test_v16_validation_only(case):
+    files = [case.db, case.old, case.new]
+    original = [p.read_bytes() for p in files]
+    run = case.cli("--unit", "$")
+    assert run.returncode == 4, run.stderr
+    assert not run.stderr and run.stdout.startswith("Validation only ")
+    assert VERSIONS == (tieout.__version__, duckdb.__version__, sqlglot.__version__)
+    assert str(VERSIONS) in run.stdout and "'orders': (2," in run.stdout
+    assert [p.read_bytes() for p in files] == original
+    assert not case.out.exists()
+
+
+def test_v16_reorder(case):
+    def capture():
+        with snapshot(case.args()) as snap:
+            return snap.tables["orders"].fingerprint(snap.db)
+
+    first = capture()
+    assert first == capture()
+    count, digest = first
+    assert count == 2 and len(bytes.fromhex(digest)) == 32
+    case.execute("create or replace table orders as select * from orders order by id desc")
+    assert capture() != first
+    case.execute("create or replace table orders as select * from orders order by id")
+    assert capture() == first
+    case.execute("alter table orders alter column quantity type bigint")
+    assert capture() != first
+
+
+def test_v16_input_change(case):
+    with pytest.raises(ValueError, match="INPUT_CHANGED"), snapshot(case.args()) as snap:
+        snap.tables["orders"].fingerprint(snap.db)
+        case.new.write_text("changed")
+
+
+def test_v16_refusal(case):
+    case.out.write_bytes(b"preserve me")
+    run = case.cli()
+    assert run.returncode == 2 and not run.stdout and run.stderr == "OUTPUT_EXISTS\n"
+    assert case.out.read_bytes() == b"preserve me"
+
+
+def test_v19_offline(case):
+    def verify(db):
+        settings = dict(db.execute("select name,value from duckdb_settings()").fetchall())
+        for key in ("autoinstall_known_extensions", "autoload_known_extensions", "allow_community_extensions"):
+            assert settings[key] == "false"
+
+    with connect(str(case.db), read_only=True) as db:
+        verify(db)
+    with snapshot(case.args()) as snap:
+        verify(snap.db)
+        assert snap.db.execute("select current_setting('enable_external_access')").fetchone() == (False,)
+        assert snap.db.execute("select read_only from duckdb_databases() where database_name='snap'").fetchone() == (True,)
+        with pytest.raises(duckdb.Error):
+            snap.db.execute("select * from read_csv(?)", [str(case.old)])
+
+
+def test_v19_parquet(case):
+    path = case.root / "file's orders.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        db.sql("select * from orders order by id desc").write_parquet(str(path))
+    original = path.read_bytes()
+    registration = f"sales={path}"
+    with snapshot(case.args(registration)) as snap:
+        table = snap.tables["sales"]
+        assert table.filename == path.name and table.identity == "file_row_number"
+        assert snap.db.execute(f"select id, {table.identity} from {table.sql} order by 2").fetchall() == [(20, 0), (10, 1)]
+        assert table.fingerprint(snap.db)[0] == 2
+    sql = SIMPLE.replace("orders", "sales")
+    case.queries(sql, sql)
+    run = case.cli("--parquet", registration, fact="sales.id")
+    assert run.returncode == 4 and run.stderr == "" and "'sales': (2," in run.stdout
+    assert path.read_bytes() == original and not case.out.exists()
+
+
+@pytest.mark.parametrize("bad", ["s3://bucket/input", "https://example.invalid/x", "file:///tmp/x",
+                                 "//host/share", "*.parquet", "files[1]", "orders?.db"])
+def test_v19_remote_and_globs(case, bad):
+    assert case.reject(2, db=bad) == "LOCAL_PATH\n"
+    assert case.reject(2, "--parquet", "input=" + bad) == "LOCAL_PATH\n"
+
+
+def test_v19_subprocess_isolation():
+    if sys.platform == "linux" and "GITHUB_ACTIONS" in os.environ:
+        result = subprocess.run([sys.executable, "-c", "import socket; print(socket.if_nameindex())"],
+                                capture_output=True, text=True, check=True)
+        assert result.stdout.strip() == "[(1, 'lo')]"
