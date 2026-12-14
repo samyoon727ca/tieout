@@ -187,3 +187,51 @@ def test_v09_ordinary_fanout(case, expr):
     sql = ORDINARY.replace("sum(a.price)", expr)
     case.queries(sql, sql)
     check(case, 4)
+
+
+@pytest.mark.parametrize("collation", ["NOCASE", "NOACCENT", "NFC", "POSIX", "C"])
+def test_v09_collated_join_keys_rejected(case, collation):
+    case.execute(f"""
+        create or replace table orders(id int, customer varchar collate {collation}, region varchar, amount decimal(12,2));
+        insert into orders values (10, 'a', 'E', 12.30);
+        create or replace table addresses(customer varchar, label varchar, updated timestamp, priority int, price decimal(9,2));
+        insert into addresses values ('A', 'E', NULL, 1, 4.00), ('a', 'W', NULL, 2, 5.00);
+    """)
+    deduped = WINDOW.replace("sum(o.amount)", "sum(d.price)")
+    if collation == "NOCASE":
+        with snapshot(case.args()) as snap:
+            # Both ordinary and deduplicated joins actually fan out across 'A' and 'a'.
+            assert snap.db.execute(ORDINARY).fetchall() == [("E", 9)]
+            assert sorted(snap.db.execute(deduped).fetchall()) == [("E", 4), ("W", 5)]
+    # Unreferenced collated columns do not block queries that avoid them.
+    case.queries(SIMPLE, SIMPLE)
+    check(case, 4)
+    case.queries(SIMPLE, ORDINARY)
+    assert case.reject(6) == "new:2:39 COLLATION\n"
+    case.queries(SIMPLE, deduped)
+    assert case.reject(6) == "new:4:16 COLLATION\n"
+
+
+def test_v09_dimension_collation_and_default_varchar_lookup(case):
+    case.execute("""
+        create or replace table orders(id int, customer varchar, region varchar, amount decimal(12,2));
+        insert into orders values (10, 'a', 'E', 12.30);
+        create or replace table addresses(customer varchar collate nocase, label varchar, updated timestamp, priority int, price decimal(9,2));
+        insert into addresses values ('A', 'E', NULL, 1, 4.00), ('a', 'W', NULL, 2, 5.00);
+    """)
+    via_star = "with p as (select * from addresses) " + ORDINARY.replace("addresses", "p")
+    for sql in (ORDINARY, via_star, WINDOW.replace("sum(o.amount)", "sum(d.price)")):
+        case.queries(SIMPLE, sql)
+        assert case.reject(6).endswith(" COLLATION\n")
+
+    # Plain default-collation VARCHAR keeps 'A' and 'a' distinct in both grouping and joins.
+    case.execute("alter table addresses alter customer type varchar")
+    deduped = WINDOW.replace("sum(o.amount)", "sum(d.price)")
+    with snapshot(case.args()) as snap:
+        assert snap.db.execute(ORDINARY).fetchall() == [("E", 5)]
+        assert snap.db.execute(deduped).fetchall() == [("W", 5)]
+    case.queries(ORDINARY, deduped)
+    check(case, 4)
+    case.execute("insert into addresses values ('a', 'W', NULL, 3, 6.00)")
+    case.queries(SIMPLE, ORDINARY)
+    assert case.reject(6) == "new:2:1 MANY_VALUED_LOOKUP\n"

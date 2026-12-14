@@ -3,6 +3,7 @@ from argparse import Namespace
 from collections.abc import Iterator
 from typing import NamedTuple
 
+import duckdb
 import sqlglot
 
 from .snapshot import NAME, Fence, Snapshot
@@ -46,6 +47,7 @@ class Query:
         self.joins: dict[Source, tuple[str, Column, Column]] = {}
         self.partition: dict[str, str] = {}
         self.orders: dict[str, list[tuple[Column, str, str]]] = {}
+        self.plain_text: set[tuple[str, str]] = set()
         self.text, self.i, self.starts, self.ends = "", 0, {0: 0}, {0: 0}
         dialect = sqlglot.Dialect.get_or_raise("duckdb")
         tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
@@ -116,6 +118,19 @@ class Query:
         self.require(len(matches) == 1, "COLUMN", start)
         self.refs[self.mark("column", start)] = col = matches[0]
         self.require(col.type in INTEGER or bool(re.fullmatch(rf"{DECIMAL}|VARCHAR|DATE|BOOLEAN|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", col.type)), "TYPE", start)
+        if col.type == "VARCHAR":
+            relation = self.names[col.alias]
+            relation = self.inputs[relation][0] if relation in self.ctes else relation
+            key = (relation, col.name)
+            if key not in self.plain_text:
+                try:
+                    self.snap.db.execute(
+                        f'SELECT "{col.name}" = (\'\' COLLATE POSIX), "{col.name}" = (\'\' COLLATE C) '
+                        f"FROM {self.snap.tables[relation].sql} LIMIT 0"
+                    )
+                except (duckdb.BinderException, duckdb.CatalogException):
+                    self.require(False, "COLLATION", start)
+                self.plain_text.add(key)
         return col
 
     def scan(self, fact: bool = False, cte: bool = False) -> str:
