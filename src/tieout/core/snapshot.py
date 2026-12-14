@@ -20,14 +20,14 @@ class Fence(ValueError):
 
 def connect(database: str = ":memory:", read_only: bool = False) -> duckdb.DuckDBPyConnection:
     db = duckdb.connect(database, read_only=read_only, config=dict.fromkeys(SETTINGS, "false"))
-    values: dict[str, str] = dict(db.execute("SELECT name,value FROM duckdb_settings()").fetchall())
+    values: dict[str, str] = dict(db.execute("SET TimeZone='UTC'; SELECT name,value FROM duckdb_settings()").fetchall())
     if any(values.get(k) != "false" for k in SETTINGS):
         db.close()
         raise Fence("EXTENSIONS")
     return db
 
 def local(name: str, output: bool = False) -> Path:
-    invalid = re.compile(r"[:?*\[\]\\]|^//").search
+    invalid = re.compile(r"[:?*\[\]\\\x00]|^//").search
     if not name or invalid(name):
         raise ValueError("LOCAL_PATH")
     path = Path(name)
@@ -104,8 +104,7 @@ def snapshot(args: Namespace) -> Iterator[Snapshot]:
             definition = (ddl or "").encode()
             if not ddl or any(definition.startswith(b"GENERATED ALWAYS AS(", i) for i, _ in duckdb.tokenize(ddl)):
                 continue
-            filename = files[name].name if name in files else ""
-            if filename:
+            if filename := files[name].name if name in files else "":
                 del columns["file_row_number"]
             tables[name] = Table(f'"{source}".main."{name}"', columns, "file_row_number" if filename else "rowid", filename)
         yield Snapshot(db, (old, new), tables)

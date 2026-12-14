@@ -8,7 +8,7 @@ import sqlglot
 from conftest import SIMPLE
 
 import tieout
-from tieout.core.snapshot import VERSIONS, connect, snapshot
+from tieout.core.snapshot import VERSIONS, connect, local, snapshot
 
 
 def test_v16_validation_only(case):
@@ -21,7 +21,6 @@ def test_v16_validation_only(case):
     assert str(VERSIONS) in run.stdout and "'orders': (2," in run.stdout
     assert [p.read_bytes() for p in files] == original
     assert not case.out.exists()
-
 
 def test_v16_reorder(case):
     def capture(name="orders"):
@@ -45,12 +44,10 @@ def test_v16_reorder(case):
     case.execute("create or replace table dim as select * from dim order by rowid desc")
     assert capture("dim") != before
 
-
 def test_v16_input_change(case):
     with pytest.raises(ValueError, match="INPUT_CHANGED"), snapshot(case.args()) as snap:
         snap.tables["orders"].fingerprint(snap.db)
         case.new.write_text("changed")
-
 
 def test_v16_refusal(case):
     case.out.write_bytes(b"preserve me")
@@ -58,10 +55,10 @@ def test_v16_refusal(case):
     assert run.returncode == 2 and not run.stdout and run.stderr == "OUTPUT_EXISTS\n"
     assert case.out.read_bytes() == b"preserve me"
 
-
 def test_v19_offline(case):
     def verify(db):
         settings = dict(db.execute("select name,value from duckdb_settings()").fetchall())
+        assert settings["TimeZone"] == "UTC"
         for key in ("autoinstall_known_extensions", "autoload_known_extensions", "allow_community_extensions"):
             assert settings[key] == "false"
 
@@ -73,7 +70,6 @@ def test_v19_offline(case):
         assert snap.db.execute("select readonly from duckdb_databases() where database_name='snap'").fetchone() == (True,)
         with pytest.raises(duckdb.Error):
             snap.db.execute("select * from read_csv(?)", [str(case.old)])
-
 
 def test_v19_parquet(case):
     path = case.root / "file's orders.parquet"
@@ -99,6 +95,9 @@ def test_v19_remote_and_globs(case, bad):
     assert case.reject(2, db=bad) == "LOCAL_PATH\n"
     assert case.reject(2, "--parquet", "input=" + bad) == "LOCAL_PATH\n"
 
+def test_v19_embedded_nul():
+    with pytest.raises(ValueError, match="^LOCAL_PATH$"):
+        local("a\x00b")
 
 def test_v19_symlink_loop(case):
     loop = case.root / "loop"
@@ -107,7 +106,6 @@ def test_v19_symlink_loop(case):
     case.new.unlink()
     case.new.symlink_to(loop)
     assert case.reject(2) == "LOCAL_PATH\n"
-
 
 def test_v19_subprocess_isolation():
     if sys.platform == "linux" and "GITHUB_ACTIONS" in os.environ:

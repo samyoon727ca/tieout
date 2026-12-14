@@ -74,9 +74,13 @@ def test_v14_tail(case, suffix):
     ("1:16 GROUP_TYPE", SIMPLE.replace("region,", "region, id,")),
     ("1:57 TYPE", SIMPLE.replace("group by", "where bad <> 'NaN' group by")),
     ("1:62 GRAMMAR", SIMPLE.replace("group by", "where id > 1e3 group by")),
+    ("1:66 PRECISION", SIMPLE.replace("group by", f"where amount = {'9'*38} group by")),
     ("1:64 GRAMMAR", SIMPLE.replace("group by", "where id > 0 or id is null group by")),
     ("1:60 GRAMMAR", SIMPLE.replace("group by", "where id in (select id from orders) group by")),
     ("1:6 GRAMMAR", "with recursive x as (select * from addresses) " + SIMPLE),
+    ("1:6 CTE", "with orders as (select * from addresses) " + SIMPLE),
+    *(("2:3 CTE", f"with d as (select * from addresses),\n  {name} as (select * from addresses) " + SIMPLE)
+      for name in ("d", "addresses")),
     ("1:1 GRAMMAR", "install httpfs"), ("1:1 GRAMMAR", "attach 'x.duckdb' as x"), ("1:1 GRAMMAR", "load httpfs"),
     ("12:7 DEDUPE_FILTER", DEDUPE.replace("o.id > 0", "d.label = 'E'")),
     ("10:1 JOIN_KEY", DEDUPE.replace("PARTITION BY a.customer", "PARTITION BY a.priority")),
@@ -159,7 +163,8 @@ def test_v15_original_slices(case):
 @pytest.mark.parametrize("sql", [
     DEDUPE, AREA, SIMPLE.replace("sum(amount)", "count(*)"), SIMPLE.replace("sum(amount)", "count(amount)"),
     DEDUPE.replace("a.priority > 0", "a.updated >= '2024-02-29 12:30:00'"),
-    SIMPLE.replace("as revenue", "AS value"), SIMPLE.replace("as revenue", '"value"'),
+    SIMPLE.replace("group by", f"where amount < {'9'*36}.99 group by"),
+    *(SIMPLE.replace("as revenue", alias) for alias in ("AS from", 'AS "from"', "AS value", '"value"')),
     'select SUM("amount") revenue, "region" from "orders" as "from" where id >= -2 group by region',
     """with dim as (select customer k, label as place from addresses where label <> 'X')
        select d.place as region, sum(o.amount) revenue from orders o
@@ -168,7 +173,7 @@ def test_v15_original_slices(case):
 def test_supported_queries_bind_in_duckdb(case, sql):
     args = case.args()
     args.by = "area" if sql == AREA else "region"
-    args.measure = "value" if "value" in sql else "revenue"
+    args.measure = next(name for name in ("revenue", "value", "from") if name in sql)
     with snapshot(args) as snap:
         query = Query(sql, "old", snap, args)
         assert snap.db.execute(query.sql).fetchall()
@@ -197,17 +202,14 @@ def test_catalog(case, ddl, reason):
     case.execute(ddl)
     assert case.reject(6).strip().endswith(reason)
 
-
 def test_default_text(case):
     case.execute("alter table orders add note varchar default 'GENERATED ALWAYS AS('")
     assert case.cli().returncode == 4
-
 
 def test_v14_product_precision(case):
     case.execute("alter table addresses alter column price type decimal(38,2)")
     case.queries(SIMPLE, DEDUPE)
     assert case.reject(6).strip().endswith(" PRECISION")
-
 
 def test_v15_renamed_cte_key(case):
     sql = DEDUPE.replace("SELECT *", "SELECT a.customer AS key_col, label, price")

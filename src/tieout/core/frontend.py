@@ -9,7 +9,7 @@ from .snapshot import NAME, Fence, Snapshot
 
 INTEGER = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}
 ID = rf'(?:{NAME}|"{NAME}")'
-DECIMAL = r"DECIMAL\(\d+,\d+\)"
+DECIMAL = r"DECIMAL\(\d+,(\d+)\)"
 
 class Source(NamedTuple):
     side: str
@@ -50,8 +50,8 @@ class Query:
                 self.text += " ".join(sql[token.start:token.end+1].lower().split()) + " "
                 self.ends[len(self.text)] = token.end+1
             self.starts[len(self.text)] = len(sql)
-            for _ in self.items("with "):
-                self.dimension(self.read(self.alias_id + r"as \( ")[0].strip('"'))
+            for at in self.items("with "):
+                self.dimension(self.read(self.alias_id + r"as \( ")[0].strip('"'), at)
             self.select(True)
             self.outputs(args.by.lower(), args.measure.lower())
             self.take("; ")
@@ -134,7 +134,7 @@ class Query:
         self.scope: dict[str, dict[str, Column]] = {}
         self.deduped: dict[str, str] = {}
         self.read("select ")
-        self.projection, self.end = self.i, self.i + len(self.read(r"((?:[^ ]+ )*?)from ")[0])
+        self.projection, self.end = self.i, self.i + len(self.read(r"((?:[^ ]+ )*?)(?<!\bas )from ")[0])
         self.base = self.scan(root, not root)
         while root and (join := self.take(r"(?:left (?:outer )?|inner )?join ")):
             start = join.start()
@@ -153,10 +153,11 @@ class Query:
             self.require(col.alias not in self.deduped, "DEDUPE_FILTER", start)
             if not self.take("is (?:not )?null "):
                 self.read("(?:=|<>|!=|<|>|<=|>=) ")
-                if col.type in INTEGER or re.fullmatch(DECIMAL, col.type):
-                    self.read(r"(?:- )?(?=[0-9.]{1,39} )[0-9]{1,38}(?:\.[0-9]+)? ")
+                literal, decimal = self.i, re.fullmatch(DECIMAL, col.type)
+                if col.type in INTEGER or decimal:
+                    whole, = self.read(r"(?:- )?(?=[0-9.]{1,39} )([0-9]{1,38})(?:\.[0-9]+)? ")
+                    self.require(not decimal or len(whole.lstrip("0")) + int(decimal[1]) <= 38, "PRECISION", literal)
                 else:
-                    literal = self.i
                     self.read("(?:true|false) " if col.type == "BOOLEAN" else "'(?:[^']|'')*' ")
                     if col.type == "DATE" or col.type.startswith("TIMESTAMP"):
                         value = self.sql[self.starts[literal]+1:self.ends[self.i]-1].replace("''", "'")
@@ -164,9 +165,9 @@ class Query:
                         self.require(valid == (True,), "TEMPORAL_LITERAL", literal)
             self.mark("predicate", start)
 
-    def dimension(self, name: str) -> None:
+    def dimension(self, name: str, at: int) -> None:
         self.select(False)
-        self.require(name != self.fact and name not in self.ctes and all(n != name for n, _ in self.scans.values()), "CTE")
+        self.require(name != self.fact and name not in self.ctes and all(n != name for n, _ in self.scans.values()), "CTE", at)
         if qualify := self.take(r"qualify row_number \( \) over \( partition by "):
             self.partition[name] = self.column().name
             order, self.orders[name] = self.i, []
