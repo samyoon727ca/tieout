@@ -303,29 +303,30 @@ def check_b(trace: Trace, expected: dict[tuple[int, str | None], State], changed
         raise ReplayError("CHECK_B")
 
 
-def require(ok: bool) -> None:
-    if not ok:
-        raise ReplayError("CHECK_C")
-
-
 def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
+    def require(ok: bool) -> None:
+        if not ok:
+            raise ReplayError("CHECK_C")
+
     q, inputs, stages, terminal = trace
-    require(len(inputs) == len(changed) and {r.fact for r in inputs} == changed)
+    require(len({r.id[2] for r in inputs}) == len(inputs) == len(changed))
+    require({r.fact for r in inputs} == changed)
     require([s.source for s in stages] == [*q.joins, *q.filters[""]])
     for r in inputs:
-        base = r.bindings.get(q.base)
-        require(q.scans.get(r.stage) == (q.fact, q.base) and type(r.fact) is int)
-        require(isinstance(base, Base) and base.values[q.fact_key] == r.fact and r.parent is None)
+        require(q.scans.get(r.stage) == (q.fact, q.base) and r.bindings.keys() == {q.base})
+        base = r.bindings[q.base]
+        require(isinstance(base, Base) and base.values[q.fact_key] == r.fact and type(r.fact) is int and r.parent is None)
     for stage in stages:
         op = stage.operation
         if isinstance(op, Dimension):
-            d = op.lookup
+            d, partitions = op.lookup, op.partitions.values()
             require(d.join == stage.source and q.joins.get(d.join) == (d.kind, d.fact_key, d.key))
+            require(len({b.identity for rows in partitions for b in rows}) == sum(map(len, partitions)))
         else:
             require(q.filters[""].get(stage.source) == op.condition)
-        children = iter(stage.rows)
+        require(len({r.id for r in stage.rows}) == len(stage.rows))
+        children, dead = iter(stage.rows), set()
         require(len(stage.outcomes) == len(inputs))
-        dead = set()
         for row in inputs:
             parent = row.id
             require(parent in stage.outcomes)
@@ -348,7 +349,8 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
                 require(next(children, None) == Row(row.fact, stage.source, bindings, parent))
         require(next(children, None) is None and stage.deaths == dead)
         inputs = stage.rows
-    require(len(terminal) == len(inputs) and all(t == project(q, r, scale) for r, t in zip(inputs, terminal)))
+    require(len(terminal) == len(inputs))
+    require(all(t.row.id == r.id and t == project(q, r, scale) for r, t in zip(inputs, terminal)))
 
 
 class Evidence(NamedTuple):

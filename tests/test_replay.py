@@ -217,6 +217,51 @@ def test_check_b_and_c_reject_independent_corruption(case):
         check_c(*args)
 
 
+def assert_only_c_fails(trace, states, summary):
+    check_b(trace, states, summary.changed_facts)
+    with pytest.raises(ReplayError, match="^CHECK_C$") as error:
+        check_c(trace, summary.changed_facts, summary.scale)
+    assert error.value.exit_code == 4
+
+
+@pytest.mark.parametrize("corruption", ["extra_binding", "duplicate_fact_witness"])
+def test_check_c_rejects_invalid_root_without_joins(case, corruption):
+    case.execute("update orders set customer=1")
+    s, e = reconstruct(case, SIMPLE, JOIN.format(""))
+    if corruption == "extra_binding":
+        e.old.roots[0].bindings["a"] = e.bases["addresses"][0]
+    else:
+        e.bases["orders"][1].identity = e.bases["orders"][0].identity
+    assert_only_c_fails(e.old, s.old_contributions, s)
+
+
+@pytest.mark.parametrize("same_key", [True, False])
+def test_check_c_rejects_duplicate_physical_witness(case, same_key):
+    if not same_key:
+        case.execute("update addresses set customer=2 where priority=2")
+    old = SIMPLE.replace("group by", "where id < 0 group by")
+    s, e = reconstruct(case, old, JOIN.format(""))
+    first, second = e.bases["addresses"]
+    second.identity = first.identity
+    # Across keys the fact IDs still distinguish the two stage rows.
+    assert (e.new.terminal[0].row.id == e.new.terminal[1].row.id) is same_key
+    assert_only_c_fails(e.new, s.new_contributions, s)
+
+
+@pytest.mark.parametrize("terminal_only", [False, True])
+def test_check_c_rejects_duplicate_stage_identity_with_distinct_witnesses(case, terminal_only):
+    s, e = reconstruct(case, SIMPLE, JOIN.format("join addresses b on b.customer=o.customer"))
+    terminals = e.new.terminal
+    if terminal_only:
+        row = terminals[2].row
+        terminals[2] = terminals[2]._replace(row=row._replace(bindings=row.bindings.copy()))
+    # Reverse the two roles' insertion order without changing either alias's value.
+    bindings = terminals[2].row.bindings
+    bindings["a"] = bindings.pop("a")
+    assert terminals[2].row.id == terminals[1].row.id
+    assert_only_c_fails(e.new, s.new_contributions, s)
+
+
 def test_shared_physical_slice_and_stage_counts(case):
     case.execute("""
         create or replace table orders as select i id, i customer, 1 amount from range(1000) t(i);
