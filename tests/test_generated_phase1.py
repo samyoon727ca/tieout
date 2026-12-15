@@ -19,7 +19,7 @@ def load_pair(case, pair):
         db.execute("""
             create or replace table orders(id int, customer int, gate int, region varchar, amount decimal(12,2), qty int, eligible boolean);
             create or replace table candidates(customer int, label varchar, priority int, price decimal(9,2), eligible boolean);
-            create or replace table gates(k int, eligible boolean, flag int);
+            create or replace table gates(k int, eligible boolean, flag int, label varchar);
         """)
         db.executemany("insert into orders values (?, ?, ?, ?, ?, ?, ?)", [
             (i, c, g, r, Decimal(a).scaleb(-2) if a is not None else None, q, e) for i, (c, g, r, a, q, e) in enumerate(pair.facts)
@@ -29,12 +29,12 @@ def load_pair(case, pair):
                 (c.customer, c.label, c.priority, Decimal(c.price).scaleb(-2) if c.price is not None else None, c.eligible) for c in pair.candidates
             ])
         if pair.gates:
-            db.executemany("insert into gates values (?, ?, ?)", pair.gates)
+            db.executemany("insert into gates values (?, ?, ?, ?)", pair.gates)
 
 
 def render_sql(spec):
     alias, order = ("shipping", "desc nulls first") if spec.descending else ("a", "asc")
-    group = "o.region" if spec.group_on_fact else f"{alias}.place"
+    group = {"fact": "o.region", "addr": f"{alias}.place", "gate": "g.label"}[spec.group_src]
     expr = {"amount": "sum(o.amount)", "qty": "sum(o.qty)", "price": f"sum({alias}.price)", "product": f"sum(o.qty * {alias}.price)",
             "count_star": "count(*)", "count_amount": "count(o.amount)", "count_label": f"count({alias}.place)"}[spec.measure]
     proj = f"{expr} as revenue, {group} as region" if spec.swap_order else f"{group} as region, {expr} as revenue"
@@ -117,6 +117,7 @@ def test_generated_phase1_ledger_and_threads():
         seen["identical" if summary.identical else "changed"] += 1
         seen["structural_only"] += int(bool(summary.structural_only_facts))
         seen["nonzero_gross"] += int(summary.gross > 0)
+        seen["multi_group"] += int(any(len(c) > len({f for f, _ in c}) for c in (summary.old_contributions, summary.new_contributions)))
 
     seen = _run_property(verify)
-    assert seen["checked"] >= 100 and seen["changed"] > 0 and seen["structural_only"] > 0 and seen["nonzero_gross"] > 0
+    assert seen["checked"] >= 100 and seen["changed"] > 0 and seen["structural_only"] > 0 and seen["nonzero_gross"] > 0 and seen["multi_group"] > 0

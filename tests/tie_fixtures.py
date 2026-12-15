@@ -117,7 +117,7 @@ def expected_ties(data):
 
 class QuerySpec(NamedTuple):
     measure: str
-    group_on_fact: bool
+    group_src: str
     gate_mode: str
     descending: bool
     filter_eligible: bool
@@ -127,7 +127,7 @@ class QuerySpec(NamedTuple):
 class PairFixture(NamedTuple):
     facts: list[tuple[int | None, int | None, str | None, int | None, int | None, bool | None]]
     candidates: list[Candidate]
-    gates: list[Gate]
+    gates: list[tuple[int | None, bool | None, int | None, str | None]]
     family: str
     old: QuerySpec
     new: QuerySpec
@@ -137,21 +137,25 @@ class PairFixture(NamedTuple):
 def pair_fixtures(draw):
     family = draw(st.sampled_from(["sum", "count"]))
     measures = ["amount", "price", "product", "qty"] if family == "sum" else ["count_star", "count_amount", "count_label"]
-    spec = st.builds(QuerySpec, st.sampled_from(measures), st.booleans(),
-                     st.sampled_from(["none", "inner", "left", "deduped"]), st.booleans(), st.booleans(), st.booleans())
-    qty = st.one_of(st.none(), st.just(0), st.integers(-5, 5))
-    price = st.one_of(st.none(), st.just(0), st.integers(-500, 500))
+    specs = []
+    for _ in range(2):
+        mode = draw(st.sampled_from(["none", "inner", "left", "deduped"]))
+        groups = ["fact", "addr", "gate"] if mode in ("inner", "left") else ["fact", "addr"]
+        specs.append(QuerySpec(draw(st.sampled_from(measures)), draw(st.sampled_from(groups)), mode, draw(st.booleans()), draw(st.booleans()), draw(st.booleans())))
+    qty, price = st.one_of(st.none(), st.just(0), st.integers(-5, 5)), st.one_of(st.none(), st.just(0), st.integers(-500, 500))
     facts = draw(st.lists(st.tuples(key, key, label, cents, qty, flag), min_size=1, max_size=6))
     candidates = draw(st.lists(st.builds(Candidate, key, label, priority, price, flag), max_size=7))
-    gates = draw(st.lists(st.builds(Gate, key, flag, priority), max_size=5))
-    return PairFixture(facts, candidates, gates, family, draw(spec), draw(spec))
+    gates = draw(st.lists(st.tuples(key, flag, priority, label), max_size=5))
+    if draw(st.booleans()):
+        gates += [(1, True, None, "East"), (1, True, None, "West"), (1, True, None, draw(label))]
+    return PairFixture(facts, candidates, gates, family, specs[0], specs[1])
 
 
 def eval_side(pair, spec, scale):
     """Independently compute (outputs, contributions) from raw fixture records, or None if blocked."""
     dim_measure = spec.measure in ("price", "product", "count_label")
     if dim_measure and spec.gate_mode in ("inner", "left"):
-        keys = [g.key for g in pair.gates if g.eligible and g.flag is None and g.key is not None]
+        keys = [g[0] for g in pair.gates if g[1] and g[2] is None and g[0] is not None]
         if len(keys) != len(set(keys)):
             return None
     parts = defaultdict(list)
@@ -163,28 +167,29 @@ def eval_side(pair, spec, scale):
         prios = [r.priority for r in rows if r.priority is not None]
         best = None if (not prios or (spec.descending and len(prios) < len(rows))) else (max(prios) if spec.descending else min(prios))
         cand_winners[customer] = [r for r in rows if r.priority == best]
-    dedup_gates = {g.key for g in pair.gates if g.eligible and g.key is not None}
+    dedup_gates = {g[0] for g in pair.gates if g[1] and g[0] is not None}
     factor, acc = 10**scale, defaultdict(lambda: [0, 0, None])
     for fid, (cust, gate_k, region, amount, qty, eligible) in enumerate(pair.facts):
         if spec.filter_eligible and not eligible:
             continue
         if spec.gate_mode == "none":
-            copies = 1
+            gate_labels = [None]
         elif spec.gate_mode == "deduped":
-            copies = int(gate_k is not None and gate_k in dedup_gates)
+            gate_labels = [None] if (gate_k is not None and gate_k in dedup_gates) else []
         else:
-            matches = [g for g in pair.gates if g.eligible and g.key is not None and g.key == gate_k]
-            copies = 1 if (spec.gate_mode == "left" and not matches) else sum(1 for g in matches if g.flag is None)
-        if not copies:
+            matches = [g for g in pair.gates if g[1] and g[0] is not None and g[0] == gate_k]
+            gate_labels = [None] if (spec.gate_mode == "left" and not matches) else [g[3] for g in matches if g[2] is None]
+        if not gate_labels:
             continue
         winners = cand_winners.get(cust, []) if cust is not None else []
         if len(winners) > 1:
-            need_label, need_price = (not spec.group_on_fact) or spec.measure == "count_label", spec.measure in ("price", "product")
+            need_label, need_price = spec.group_src == "addr" or spec.measure == "count_label", spec.measure in ("price", "product")
             if len({(w.label if need_label else None, w.price if need_price else None) for w in winners}) > 1:
                 return None
         win = winners[0] if winners else None
-        entry = acc[(fid, region if spec.group_on_fact else (win.label if win else None))]
-        for _ in range(copies):
+        for g_label in gate_labels:
+            group = region if spec.group_src == "fact" else (g_label if spec.group_src == "gate" else (win.label if win else None))
+            entry = acc[(fid, group)]
             entry[0] += 1
             if pair.family == "count":
                 arg = True if spec.measure == "count_star" else (amount if spec.measure == "count_amount" else (win.label if win else None))

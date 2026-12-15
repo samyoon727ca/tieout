@@ -46,13 +46,13 @@ class Phase1Summary(NamedTuple):
     gross: int
 
 
-def exact_scale(dtype: str) -> int:
+def exact_type(dtype: str) -> tuple[int | None, int]:
     if dtype in INTEGER:
-        return 0
+        return None, 0
     if match := re.fullmatch(DECIMAL, dtype):
         precision, scale = int(match[1]), int(match[2])
         if 1 <= precision <= 38 and 0 <= scale <= precision:
-            return scale
+            return precision, scale
         raise Phase1Error("SCALE")
     raise Phase1Error("PROMOTION")
 
@@ -68,7 +68,7 @@ def measure_type(query: Query) -> str:
 def common_scale(old_family: str, old_type: str, new_family: str, new_type: str) -> int:
     if old_family != new_family or old_family not in ("sum", "count"):
         raise Phase1Error("PROMOTION")
-    old_scale, new_scale = exact_scale(old_type), exact_scale(new_type)
+    old_scale, new_scale = exact_type(old_type)[1], exact_type(new_type)[1]
     if old_family == "count":
         if old_scale or new_scale:
             raise Phase1Error("SCALE")
@@ -139,21 +139,25 @@ def _query(db: duckdb.DuckDBPyConnection, sql: str) -> tuple[list[str], list[tup
         raise Phase1Error("PHASE1_EXECUTION") from error
 
 
-def _parse_value(raw: object, family: str, scale: int) -> int | None:
+def _parse_value(raw: object, family: str, scale: int, precision: int | None, native_scale: int) -> int | None:
     if raw is None:
         if family == "count":
             raise Phase1Error("CHECK_A")
         return None
-    units = to_units(raw, scale)
+    native = to_units(raw, native_scale)
+    if precision is not None and abs(native) >= int(10**precision):
+        raise Phase1Error("OVERFLOW")
+    units = native * int(10 ** (scale - native_scale))
     if family == "count" and units < 0:
         raise Phase1Error("CHECK_A")
     return units
 
 
-def _check_scale(dtype: str, family: str, scale: int) -> None:
-    actual = exact_scale(dtype)
-    if (family == "count" and actual != 0) or actual > scale:
+def _check_scale(dtype: str, family: str, scale: int) -> tuple[int | None, int]:
+    precision, native_scale = exact_type(dtype)
+    if type(scale) is not int or not (0 <= scale <= 38) or (family == "count" and native_scale != 0) or native_scale > scale:
         raise Phase1Error("SCALE")
+    return precision, native_scale
 
 
 def read_outputs(
@@ -164,7 +168,7 @@ def read_outputs(
         raise Phase1Error("CHECK_A")
     if types[group_index] != "VARCHAR":
         raise Phase1Error("PROMOTION")
-    _check_scale(types[measure_index], family, scale)
+    precision, native_scale = _check_scale(types[measure_index], family, scale)
     outputs: dict[str | None, int | None] = {}
     for row in rows:
         group = row[group_index]
@@ -172,7 +176,7 @@ def read_outputs(
             raise Phase1Error("CHECK_A")
         if group in outputs:
             raise Phase1Error("DUPLICATE_OUTPUT_KEY")
-        outputs[group] = _parse_value(row[measure_index], family, scale)
+        outputs[group] = _parse_value(row[measure_index], family, scale, precision, native_scale)
     return outputs
 
 
@@ -184,7 +188,7 @@ def execute_contributions(
         raise Phase1Error("CHECK_A")
     if types[0] not in INTEGER or types[1] != "VARCHAR" or types[2] not in INTEGER or types[3] not in INTEGER:
         raise Phase1Error("PROMOTION")
-    _check_scale(types[4], family, scale)
+    precision, native_scale = _check_scale(types[4], family, scale)
     contributions: dict[tuple[int, str | None], State] = {}
     for fact_id, group, mult, nonnull, raw in rows:
         if type(fact_id) is not int:
@@ -193,7 +197,7 @@ def execute_contributions(
             raise Phase1Error("CHECK_A")
         if (key := (fact_id, group)) in contributions:
             raise Phase1Error("DUPLICATE_CONTRIBUTION_KEY")
-        contributions[key] = State(True, mult, nonnull, _parse_value(raw, family, scale))
+        contributions[key] = State(True, mult, nonnull, _parse_value(raw, family, scale, precision, native_scale))
     return contributions
 
 

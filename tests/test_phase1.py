@@ -4,23 +4,9 @@ from decimal import Decimal
 import pytest
 from conftest import SIMPLE
 
+from tieout.core import phase1 as p1
 from tieout.core.frontend import Query
-from tieout.core.phase1 import (
-    ABSENT,
-    Phase1Error,
-    SideResult,
-    State,
-    check_a,
-    common_scale,
-    compare_sides,
-    contribution_sql,
-    execute_contributions,
-    read_outputs,
-    reassemble,
-    run_phase1,
-    summarize_phase1,
-    to_units,
-)
+from tieout.core.phase1 import Phase1Error, SideResult, State
 from tieout.core.preflight import prepare
 from tieout.core.snapshot import snapshot
 
@@ -34,12 +20,10 @@ def run_cli(case, *extra, **kwargs):
 
 
 def test_v01_self_diff_and_alias_rewrites(case):
-    case.execute("""
-        create or replace table orders(id int, customer int, region varchar, amount decimal(12,2));
-        insert into orders values (-5, 1, 'East', -10.50), (0, 2, 'West', 25.00), (10, 3, NULL, NULL);
-        create or replace table addresses(customer int, label varchar, updated int, priority int);
-        insert into addresses values (1, 'East', 2, 1), (1, 'West', 1, 2), (2, 'West', 3, 1);
-    """)
+    case.execute("create or replace table orders(id int, customer int, region varchar, amount decimal(12,2));"
+                 "insert into orders values (-5, 1, 'East', -10.50), (0, 2, 'West', 25.00), (10, 3, NULL, NULL);"
+                 "create or replace table addresses(customer int, label varchar, updated int, priority int);"
+                 "insert into addresses values (1, 'East', 2, 1), (1, 'West', 1, 2), (2, 'West', 3, 1);")
     old = ("with latest as (select customer as k, label as place from addresses where priority > 0 "
            "qualify row_number() over (partition by customer order by updated desc) = 1) "
            "select d.place as region, sum(o.amount) as revenue from orders o left join latest d on o.customer = d.k group by d.place")
@@ -85,37 +69,22 @@ def test_v02_cancelling_equal_transfers_and_signed_gross(case):
 
 
 def test_v08_null_zero_absence_fanout_and_count(case):
-    case.execute("""
-        create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), alt decimal(12,2));
-        insert into orders values (1, 1, 'East', 10.00, 10.00), (2, 2, 'East', 0.00, NULL), (3, 3, 'Ghost', NULL, NULL), (4, 4, NULL, NULL, NULL);
-        create or replace table aux(customer int);
-        insert into aux values (1), (2), (2), (3), (3);
-    """)
+    case.execute("create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), alt decimal(12,2));"
+                 "insert into orders values (1, 1, 'East', 10.00, 10.00), (2, 2, 'East', 0.00, NULL), (3, 3, 'Ghost', NULL, NULL), (4, 4, NULL, NULL, NULL);"
+                 "create or replace table aux(customer int); insert into aux values (1), (2), (2), (3), (3);")
+    q = "select region, {} as revenue from orders where {} group by region"
+    s1 = "Net 0.00\nGross 0.00\nChanged facts 1\nStructural-only facts 1\n"
     for old, new, expected in [
-        ("select region, sum(amount) as revenue from orders where id = 1 group by region",
-         "select region, sum(amount) as revenue from orders where id <= 2 group by region",
-         "Net 0.00\nGross 0.00\nChanged facts 1\nStructural-only facts 1\n"),
-        ("select region, sum(alt) as revenue from orders where id = 2 group by region",
-         "select region, sum(amount) as revenue from orders where id = 2 group by region",
-         "Net 0.00\nGross 0.00\nChanged facts 1\nStructural-only facts 1\n"),
-        ("select region, sum(alt) as revenue from orders where id <= 2 group by region",
-         "select region, sum(amount) as revenue from orders where id <= 2 group by region",
-         "Net 0.00\nGross 0.00\nChanged facts 1\nStructural-only facts 1\n"),
-        ("select region, sum(amount) as revenue from orders where id <= 3 group by region",
-         "select region, sum(amount) as revenue from orders where id <= 2 group by region",
-         "Net 0.00\nGross 0.00\nChanged facts 1\nStructural-only facts 1\n"),
-        ("select region, sum(amount) as revenue from orders where id >= 3 group by region",
-         "select region, sum(amount) as revenue from orders where id = 3 group by region",
-         "Net 0.00\nGross 0.00\nChanged facts 1\nStructural-only facts 1\n"),
+        (q.format("sum(amount)", "id = 1"), q.format("sum(amount)", "id <= 2"), s1),
+        (q.format("sum(alt)", "id = 2"), q.format("sum(amount)", "id = 2"), s1),
+        (q.format("sum(alt)", "id <= 2"), q.format("sum(amount)", "id <= 2"), s1),
+        (q.format("sum(amount)", "id <= 3"), q.format("sum(amount)", "id <= 2"), s1),
+        (q.format("sum(amount)", "id >= 3"), q.format("sum(amount)", "id = 3"), s1),
         ("select o.region, sum(o.amount) as revenue from orders o where o.id <= 3 group by o.region",
          "select o.region, sum(o.amount) as revenue from orders o join aux a on o.customer = a.customer where o.id <= 3 group by o.region",
          "Net 0.00\nGross 0.00\nChanged facts 2\nStructural-only facts 2\n"),
-        ("select region, count(*) as revenue from orders where id <= 2 group by region",
-         "select region, count(alt) as revenue from orders where id <= 2 group by region",
-         "Net -1\nGross 1\nChanged facts 1\nStructural-only facts 0\n"),
-        ("select region, count(alt) as revenue from orders where id = 1 group by region",
-         "select region, count(alt) as revenue from orders where id <= 2 group by region",
-         "Net 0\nGross 0\nChanged facts 1\nStructural-only facts 1\n"),
+        (q.format("count(*)", "id <= 2"), q.format("count(alt)", "id <= 2"), "Net -1\nGross 1\nChanged facts 1\nStructural-only facts 0\n"),
+        (q.format("count(alt)", "id = 1"), q.format("count(alt)", "id <= 2"), "Net 0\nGross 0\nChanged facts 1\nStructural-only facts 1\n"),
     ]:
         case.queries(old, new)
         out = run_cli(case)
@@ -140,40 +109,67 @@ def test_v10_n1_price_lookup_signed_scales_and_exactness(case):
     case.queries("select region, sum(units) as revenue from orders group by region", new)
     assert "Net -$19.8750\nGross $20.6250\n" in run_cli(case, "--unit", "$")
 
-    case.execute("""
-        create or replace table orders(id int, sku int, region varchar, qty bigint);
-        insert into orders values (1, 1, 'E', 1000000000000000000);
-        create or replace table prices(sku int, price decimal(19,2));
-        insert into prices values (1, 12345678901234567.89);
-    """)
+    case.execute("create or replace table orders(id int, sku int, region varchar, qty bigint); insert into orders values (1, 1, 'E', 1000000000000000000);"
+                 "create or replace table prices(sku int, price decimal(19,2)); insert into prices values (1, 12345678901234567.89);")
     big = "select o.region, sum(o.qty * p.price) as revenue from orders o join prices p on o.sku = p.sku group by o.region"
     case.queries(big, big)
     with snapshot(case.args()) as snap:
         q = Query(big, "old", snap, case.args())
-        summary = run_phase1(q, prepare(q), q, prepare(q))
+        summary = p1.run_phase1(q, prepare(q), q, prepare(q))
         assert summary.old_outputs == {"E": 1234567890123456789000000000000000000} and summary.identical
 
     case.execute("create or replace table orders(id int, region varchar, amount hugeint);"
                  "insert into orders values (1, 'E', '170141183460469231731687303715884105727'), (2, 'E', 1);")
     case.queries(SIMPLE, SIMPLE)
     assert case.reject(4) == "OVERFLOW\n"
-    case.execute("create or replace table orders(id int, region varchar, amount decimal(38,2));"
-                 "insert into orders values (1, 'E', 999999999999999999999999999999999999.99), (2, 'E', 999999999999999999999999999999999999.99);")
+    for val in ("999999999999999999999999999999999999.99", "600000000000000000000000000000000000.00",
+                "-600000000000000000000000000000000000.00", "500000000000000000000000000000000000.00"):
+        case.execute(f"create or replace table orders(id int, region varchar, amount decimal(38,2));"
+                     f"insert into orders values (1, 'E', {val}), (2, 'E', {val});")
+        assert case.reject(4) == "OVERFLOW\n"
+    case.execute("create or replace table orders(id int, gate int, region varchar, amount decimal(38,2));"
+                 "insert into orders values (1, 1, 'E', 600000000000000000000000000000000000.00), (2, 2, 'E', -600000000000000000000000000000000000.00);"
+                 "create or replace table gates(k int); insert into gates values (1), (1), (2);")
+    fan = "select o.region, sum(o.amount) as revenue from orders o join gates g on o.gate = g.k group by o.region"
+    case.queries(fan, fan)
     assert case.reject(4) == "OVERFLOW\n"
+    case.execute("create or replace table orders(id int, region varchar, amount decimal(38,2), alt decimal(12,4));"
+                 "insert into orders values (1, 'E', 500000000000000000000000000000000000.00, -0.0001),"
+                 " (2, 'E', 499999999999999999999999999999999999.99, 0.0000), (3, 'W', -999999999999999999999999999999999999.99, 0.0000);")
+    case.queries(SIMPLE, "select region, sum(alt) as revenue from orders group by region")
+    assert "Net -0.0001\nGross 1,999,999,999,999,999,999,999,999,999,999,999,999.9801\n" in run_cli(case)
 
     for val, sc, code in [
         (Decimal("1.235"), 2, "ROUNDING"), (Decimal("1.230"), 2, "ROUNDING"), (1.5, 2, "PROMOTION"), (True, 0, "PROMOTION"),
         ("1", 0, "PROMOTION"), (Decimal("NaN"), 2, "PROMOTION"), (Decimal("Infinity"), 2, "PROMOTION"), (1, -1, "SCALE"), (1, 39, "SCALE"),
     ]:
         with pytest.raises(Phase1Error, match=f"^{code}$"):
-            to_units(val, sc)
+            p1.to_units(val, sc)
     for args, code in [
         (("sum", "DOUBLE", "sum", "INTEGER"), "PROMOTION"), (("sum", "UBIGINT", "sum", "INTEGER"), "PROMOTION"),
         (("sum", "INTEGER", "count", "BIGINT"), "PROMOTION"), (("sum", "DECIMAL(39,2)", "sum", "INTEGER"), "SCALE"),
         (("sum", "DECIMAL(5,6)", "sum", "INTEGER"), "SCALE"), (("count", "DECIMAL(5,2)", "count", "BIGINT"), "SCALE"),
     ]:
         with pytest.raises(Phase1Error, match=f"^{code}$"):
-            common_scale(*args)
+            p1.common_scale(*args)
+
+
+def test_multi_group_fact_gross_sums_same_sign_movements(case):
+    case.execute("create or replace table orders(id int, gate int, amount decimal(12,2));"
+                 "insert into orders values (1, 10, 10.00), (2, 20, 15.00);"
+                 "create or replace table tags(k int, region varchar, version int);"
+                 "insert into tags values (10,'East',1),(10,'West',1),(20,'East',1),(20,'West',1),(20,'West',1),"
+                 "(10,'East',2),(10,'North',2),(10,'North',2),(10,'South',2),(20,'North',2);")
+    tpl = "with t as (select k, region from tags where version = {}) select t.region, sum(o.amount) as revenue from orders o join t on o.gate = t.k group by t.region"
+    old, new = tpl.format(1), tpl.format(2)
+    case.queries(old, new)
+    with snapshot(case.args()) as snap:
+        oq, nq = Query(old, "old", snap, case.args()), Query(new, "new", snap, case.args())
+        s = p1.run_phase1(oq, prepare(oq), nq, prepare(nq))
+    assert s.old_contributions == {(1, "East"): State(True, 1, 1, 1000), (1, "West"): State(True, 1, 1, 1000), (2, "East"): State(True, 1, 1, 1500), (2, "West"): State(True, 2, 2, 3000)}
+    assert s.new_contributions == {(1, "East"): State(True, 1, 1, 1000), (1, "North"): State(True, 2, 2, 2000), (1, "South"): State(True, 1, 1, 1000), (2, "North"): State(True, 1, 1, 1500)}
+    assert s.fact_gross == {1: 3000, 2: 4500} and s.group_deltas == {"East": -1500, "North": 3500, "South": 1000, "West": -4000} and (s.net, s.gross) == (-1000, 7500)
+    assert "Net -$10.00\nGross $75.00\nChanged facts 2\nStructural-only facts 0\n" in run_cli(case, "--unit", "$")
 
 
 def test_check_a_real_duckdb_negative_and_invariants(case):
@@ -181,33 +177,33 @@ def test_check_a_real_duckdb_negative_and_invariants(case):
                  "insert into orders values (0, 'E', 10.00), (1, 'E', 5.00), (2, 'N', NULL);")
     with snapshot(case.args()) as snap:
         q = Query(SIMPLE, "old", snap, case.args())
-        orig = read_outputs(snap.db, q.sql, "sum", 2, q.group_index, q.measure_index)
-        good = execute_contributions(snap.db, contribution_sql(q, prepare(q)), "sum", 2)
+        orig = p1.read_outputs(snap.db, q.sql, "sum", 2, q.group_index, q.measure_index)
+        good = p1.execute_contributions(snap.db, p1.contribution_sql(q, prepare(q)), "sum", 2)
         assert all(type(fid) is int for fid, _ in good)
-        check_a(orig, good, "sum")
+        p1.check_a(orig, good, "sum")
         for wrong_sql in [
             "select id, region, count(*), count(amount), sum(amount) from orders where id > 0 group by id, region",
             "select id, region, count(*), count(amount), sum(amount) + 1 from orders group by id, region",
             "select id, region, count(*), count(*), coalesce(sum(amount), 0) from orders group by id, region",
         ]:
             with pytest.raises(Phase1Error, match="^CHECK_A$"):
-                check_a(orig, execute_contributions(snap.db, wrong_sql, "sum", 2), "sum")
+                p1.check_a(orig, p1.execute_contributions(snap.db, wrong_sql, "sum", 2), "sum")
         with pytest.raises(Phase1Error, match="^NULL_FACT_ID$"):
-            execute_contributions(snap.db, "select NULL::int, region, count(*), count(amount), sum(amount) from orders group by region", "sum", 2)
+            p1.execute_contributions(snap.db, "select NULL::int, region, count(*), count(amount), sum(amount) from orders group by region", "sum", 2)
         with pytest.raises(Phase1Error, match="^DUPLICATE_CONTRIBUTION_KEY$"):
-            execute_contributions(snap.db, "select id, region, 1, 1, amount from orders where id = 0 union all select id, region, 1, 1, amount from orders where id = 0", "sum", 2)
+            p1.execute_contributions(snap.db, "select id, region, 1, 1, amount from orders where id = 0 union all select id, region, 1, 1, amount from orders where id = 0", "sum", 2)
         with pytest.raises(Phase1Error, match="^DUPLICATE_OUTPUT_KEY$"):
-            read_outputs(snap.db, "select 'E'::varchar, 10.00::decimal(12,2) union all select 'E'::varchar, 5.00::decimal(12,2)", "sum", 2)
+            p1.read_outputs(snap.db, "select 'E'::varchar, 10.00::decimal(12,2) union all select 'E'::varchar, 5.00::decimal(12,2)", "sum", 2)
 
     base = SideResult({"E": 100}, {(1, "E"): State(True, 1, 1, 100)})
     diverged = SideResult({"E": 200}, {(1, "E"): State(True, 1, 1, 100)})
     with pytest.raises(Phase1Error, match="^CHECK_A$"):
-        compare_sides(base, diverged, "sum", 2)
+        p1.compare_sides(base, diverged, "sum", 2)
     with pytest.raises(Phase1Error, match="^OUTPUT_DIVERGENCE$"):
-        summarize_phase1(base, diverged, 2)
+        p1.summarize_phase1(base, diverged, 2)
     with pytest.raises(Phase1Error, match="^NULL_FACT_ID$"):
-        reassemble({(None, "E"): State(True, 1, 1, 100)}, "sum")  # type: ignore[dict-item]
+        p1.reassemble({(None, "E"): State(True, 1, 1, 100)}, "sum")  # type: ignore[dict-item]
     with pytest.raises(Phase1Error, match="^NULL_FACT_ID$"):
-        summarize_phase1(base, SideResult({"E": 100}, {(True, "E"): State(True, 1, 1, 100)}), 2)
-    structural = compare_sides(SideResult({"E": 0}, {(1, "E"): State(True, 1, 1, 0)}), SideResult({"E": 0}, {(1, "E"): State(True, 2, 2, 0)}), "sum", 2)
-    assert structural.outputs_equal and not structural.identical and structural.structural_only_facts == frozenset({1}) and ABSENT == State(False, 0, 0, None)
+        p1.summarize_phase1(base, SideResult({"E": 100}, {(True, "E"): State(True, 1, 1, 100)}), 2)
+    structural = p1.compare_sides(SideResult({"E": 0}, {(1, "E"): State(True, 1, 1, 0)}), SideResult({"E": 0}, {(1, "E"): State(True, 2, 2, 0)}), "sum", 2)
+    assert structural.outputs_equal and not structural.identical and structural.structural_only_facts == frozenset({1}) and p1.ABSENT == State(False, 0, 0, None)
