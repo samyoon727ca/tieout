@@ -317,10 +317,11 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
         base = r.bindings[q.base]
         require(isinstance(base, Base) and base.values[q.fact_key] == r.fact and type(r.fact) is int and r.parent is None)
     for stage in stages:
-        op = stage.operation
-        if isinstance(op, Dimension):
+        if isinstance(op := stage.operation, Dimension):
             d, partitions = op.lookup, op.partitions.values()
             require(d.join == stage.source and q.joins.get(d.join) == (d.kind, d.fact_key, d.key))
+            for key, rows in op.partitions.items():
+                require(key is not None and all(b.values.get(d.key.name) == key for b in rows))
             require(len({b.identity for rows in partitions for b in rows}) == sum(map(len, partitions)))
         else:
             require(q.filters[""].get(stage.source) == op.condition)
@@ -328,13 +329,11 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
         children, dead = iter(stage.rows), set()
         require(len(stage.outcomes) == len(inputs))
         for row in inputs:
-            parent = row.id
-            require(parent in stage.outcomes)
+            require((parent := row.id) in stage.outcomes)
             observed = stage.outcomes[parent]
             if isinstance(op, Test):
-                truth = op.evaluate(row.value(op.condition.column))
-                require(observed is truth)
-                count = int(bool(truth))
+                require(observed is op.evaluate(row.value(op.condition.column)))
+                count = int(bool(observed))
             else:
                 partition = op.partitions.get(row.value(d.fact_key), [])
                 n = int(bool(partition)) if d.qualify else len(partition)
@@ -346,7 +345,8 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
                 bindings = row.bindings
                 if isinstance(op, Dimension):
                     bindings = bindings | {d.key.alias: partition[i] if partition else d.join}
-                require(next(children, None) == Row(row.fact, stage.source, bindings, parent))
+                child, expected = next(children, None), Row(row.fact, stage.source, bindings, parent)
+                require(child is not None and child == expected and child.id == expected.id)
         require(next(children, None) is None and stage.deaths == dead)
         inputs = stage.rows
     require(len(terminal) == len(inputs))

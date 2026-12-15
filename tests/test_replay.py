@@ -186,35 +186,36 @@ def test_high_fanout_budget(case):
         assert cli(case, s, budget, True) == checked
 
 
-def test_check_b_and_c_reject_independent_corruption(case):
-    s, e = reconstruct(case, SIMPLE, JOIN.format("where a.priority is not null"))
-    trace = e.new
-    args = trace, s.changed_facts, s.scale
-    t = trace.terminal.pop()
-    with pytest.raises(ReplayError, match="^CHECK_B$") as error:
-        check_b(trace, s.new_contributions, s.changed_facts)
-    assert error.value.exit_code == 4
-    with pytest.raises(ReplayError, match="^CHECK_C$"):
-        check_c(*args)
-    trace.terminal.append(t)
-    check_b(trace, s.new_contributions, s.changed_facts)
-    check_c(*args)
-    join, test = trace.stages
-    # Reparent one survivor to its sibling's input, leaving totals unchanged.
-    original = test.rows[1]
-    test.rows[1] = original._replace(parent=test.rows[0].parent)
-    with pytest.raises(ReplayError, match="^CHECK_C$") as error:
-        check_c(*args)
-    assert error.value.exit_code == 4
-    test.rows[1] = original
-    check_c(*args)
-    join.outcomes[trace.roots[0].id] -= 1
-    with pytest.raises(ReplayError, match="^CHECK_C$"):
-        check_c(*args)
-    join.outcomes[trace.roots[0].id] += 1
-    test.deaths.clear()
-    with pytest.raises(ReplayError, match="^CHECK_C$"):
-        check_c(*args)
+@pytest.mark.parametrize("corruption", ["terminal", "parent", "matches", "deaths", "reorder", "wrong_key"])
+def test_check_b_and_c_reject_independent_corruption(case, corruption):
+    clause = "" if corruption in ("reorder", "wrong_key") else "where a.priority is not null"
+    s, e = reconstruct(case, SIMPLE, JOIN.format(clause))
+    join = e.new.stages[0]
+    if corruption == "terminal":
+        e.new.terminal.pop()
+        with pytest.raises(ReplayError, match="^CHECK_B$") as error:
+            check_b(e.new, s.new_contributions, s.changed_facts)
+        assert error.value.exit_code == 4
+        with pytest.raises(ReplayError, match="^CHECK_C$"):
+            check_c(e.new, s.changed_facts, s.scale)
+        return
+    if corruption == "parent":
+        test = e.new.stages[1]
+        test.rows[1] = test.rows[1]._replace(parent=test.rows[0].parent)
+    elif corruption == "matches":
+        join.outcomes[e.new.roots[0].id] -= 1
+    elif corruption == "deaths":
+        e.new.stages[1].deaths.clear()
+    elif corruption == "reorder":
+        first, second = join.rows
+        original = first.id
+        first.bindings["o"] = first.bindings.pop("o")
+        assert first.id not in (original, second.id)
+        assert first.id == e.new.terminal[0].row.id
+    else:
+        join.rows[1].bindings["a"].values["customer"] = 2
+        assert join.outcomes[e.new.roots[0].id] == 2
+    assert_only_c_fails(e.new, s.new_contributions, s)
 
 
 def assert_only_c_fails(trace, states, summary):
