@@ -17,7 +17,7 @@ def check(case, status, *flags):
     run = case.cli(*flags)
     assert run.returncode == status, (run.stdout, run.stderr)
     assert not run.stderr and not case.out.exists()
-    assert ("Validation only" in run.stdout) == (status == 4)
+    assert ("Phase 1 summary" in run.stdout) == (status == 4)
     return run.stdout
 
 

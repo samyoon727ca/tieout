@@ -5,6 +5,7 @@ import sys
 import duckdb
 
 from .core.frontend import INTEGER, Query
+from .core.phase1 import Phase1Error, Phase1Summary, format_summary, run_phase1
 from .core.preflight import audit, prepare
 from .core.snapshot import NAME, VERSIONS, Fence, snapshot
 
@@ -38,15 +39,22 @@ def main() -> int:
             except duckdb.Error:
                 print("PREFLIGHT_EXECUTION", file=sys.stderr)
                 return 4
+            summary: Phase1Summary | None = None
+            if not any(t.harmful and t.affected for t in ties):
+                summary = run_phase1(old, left, new, right)
         for tie in ties:
             if tie.harmful:
                 print(tie.diagnostic())
-        if any(t.harmful and t.affected for t in ties):
+        if summary is None:
             return 3
         for tie in ties:
             if not tie.harmful:
                 print(tie.diagnostic())
-        print("Validation only", VERSIONS, fingerprints)
+        print(format_summary(summary, args.unit or ""))
+        print("Metadata", VERSIONS, fingerprints)
+        return 4
+    except Phase1Error as error:
+        print(error, file=sys.stderr)
         return 4
     except (ValueError, OSError, duckdb.Error) as error:
         print(error if type(error) in (ValueError, Fence) else "INPUT", file=sys.stderr)
