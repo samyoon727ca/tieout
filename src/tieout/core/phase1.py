@@ -311,7 +311,7 @@ def run_phase1(old: Query, old_lookups: list[Lookup], new: Query, new_lookups: l
 def format_summary(summary: Phase1Summary, unit: str = "") -> str:
     status = "identical" if summary.identical else "changes detected"
     lines = [
-        f"Phase 1 summary (intermediate; checks B/C and reconciliation not implemented): {status}",
+        f"Phase 1 summary (intermediate; reconciliation pending): {status}",
         "Check A: passed",
         f"Net {format_amount(summary.net, summary.scale, unit)}",
         f"Gross {format_amount(summary.gross, summary.scale, unit)}",

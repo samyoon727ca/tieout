@@ -1,0 +1,263 @@
+"""Checked Phase 2 using real snapshots and the installed CLI."""
+from decimal import Decimal
+
+import pytest
+from conftest import SIMPLE
+
+from tieout.core.frontend import Query
+from tieout.core.phase1 import format_summary, run_phase1
+from tieout.core.preflight import audit, prepare
+from tieout.core.replay import ReplayError, check_b, check_c, run_phase2
+from tieout.core.snapshot import connect, snapshot
+
+PASSED = b"Check B: passed\nCheck C: passed\n"
+OVERFLOW = "Evidence incomplete — budget exceeded\n".encode()
+JOIN = ("select o.region, sum(o.amount) as revenue from orders o "
+        "left join addresses a on o.customer=a.customer {} group by o.region")
+
+
+def reconstruct(case, old, new, *files):
+    case.queries(old, new)
+    args = case.args(*files)
+    with snapshot(args) as snap:
+        a, b = Query(old, "old", snap, args), Query(new, "new", snap, args)
+        left, right = prepare(a), prepare(b)
+        assert not any(t.harmful and t.affected for t in audit(a, left) + audit(b, right))
+        summary = run_phase1(a, left, b, right)
+        evidence = run_phase2(a, left, b, right, summary)
+    return summary, evidence
+
+
+def cli(case, summary, limit=None, overflow=False, extra=()):
+    flags = [] if limit is None else ["--evidence-budget", str(limit)]
+    run = case.cli(*flags, *extra, raw=True)
+    assert run.returncode == (5 if overflow else 4) and not run.stderr and not case.out.exists()
+    assert (format_summary(summary) + "\n").encode() in run.stdout
+    assert run.stdout.endswith(OVERFLOW if overflow else PASSED), run.stdout
+    assert b"Unexplained" not in run.stdout and b"cohort" not in run.stdout.lower()
+    return run.stdout.removesuffix(OVERFLOW if overflow else PASSED)
+
+
+def test_v03_cancelled_loss_and_duplication(case):
+    case.execute("""
+        update orders set region='North', amount=12.30, placed=if(id=10, date '2026-01-01', null);
+        insert into orders(id, region, customer, amount, placed) values (30,'South',3,7,'2026-02-01');
+        insert into addresses(customer) values (3), (99)
+    """)
+    new = JOIN.format("where o.placed >= '2026-01-01'")
+    s, e = reconstruct(case, SIMPLE, new)
+    cli(case, s)
+    assert s.outputs_equal and (s.net, s.gross) == (0, 2460)
+    assert {k: len(v) for k, v in e.bases.items()} == {"orders": 2, "addresses": 2}
+    assert e.old.stage_counts == [2] and e.new.stage_counts == [2, 3, 2]
+    join, test = e.new.stages
+    assert list(join.outcomes.values()) == [2, 0]
+    assert [t.row.fact for t in e.new.terminal] == [10, 10]
+    assert list(test.outcomes.values()) == [True, True, None]
+    assert test.deaths == {join.rows[2].id} and e.new.dropped == {20}
+    assert new[test.source.start:test.source.end] == "o.placed >= '2026-01-01'"
+
+
+def test_v04_renamed_dedupe_competitors_and_harmless_class(case):
+    case.execute("""
+        update addresses set updated='2025-01-01' where priority=2;
+        insert into addresses(customer,label,priority) values (1,'E',1), (1,'X',NULL), (2,'Elsewhere',5)
+    """)
+    template = """with {name} as (select customer as k, label as place from addresses
+        where priority >= 1 qualify row_number() over
+        (partition by customer order by updated {order}, priority desc) = 1)
+        select {alias}.place as region, sum(o.amount) as revenue
+        from orders o join {name} {alias} on {alias}.k=o.customer group by {alias}.place"""
+    old = template.format(name="original", alias="bill", order="desc nulls first")
+    new = template.format(name="revised", alias="ship", order="asc nulls last")
+    s, e = reconstruct(case, old, new)
+    cli(case, s)
+    assert s.changed_facts == {10}
+    for trace, ids, ranks, group in [(e.old, [0, 2, 1], [1, 1, 3], "E"), (e.new, [1, 0, 2], [1, 2, 2], "W")]:
+        stage, = trace.stages
+        d = stage.operation
+        sql, span = trace.query.sql, d.lookup.qualify
+        assert sql[span.start:span.end].startswith("qualify row_number()")
+        assert [b.identity[-1] for b in d.partitions[1]] == ids
+        assert [b.ranks[span] for b in d.partitions[1]] == ranks
+        assert d.winners[1] == tuple(("addresses", i) for i, rank in zip(ids, ranks) if rank == 1)
+        t, = trace.terminal
+        origin, amount = trace.origins(t)
+        assert origin.witness == d.winners[1][0] and origin.value == t.group == group
+        assert origin.column.name == "label" and origin.column.binding == "place"
+        assert sql[origin.expression.start:origin.expression.end] == origin.column.alias + ".place"
+        assert sql[amount.expression.start:amount.expression.end] == "sum(o.amount)"
+    assert len(e.bases["addresses"]) == 4
+    assert list(e.bases["addresses"][3].filters.values()) == [None, None]
+    assert e.old.stages[0].operation.partitions[1][-1] is e.new.stages[0].operation.partitions[1][0]
+
+
+def test_v11_extension_vs_stored_null_and_partial_death(case):
+    case.execute("update addresses set label=NULL where priority=2")
+    s, e = reconstruct(case, JOIN.format(""), JOIN.format("where a.label != 'W'"))
+    cli(case, s)
+    join, test = e.new.stages
+    assert e.new.dropped == {20} and e.new.stage_counts == [2, 3, 1]
+    assert test.deaths == {join.rows[1].id, join.rows[2].id}
+    for row in join.rows[1:]:
+        assert test.outcomes[row.id] is None
+    stored = join.rows[1].bindings["a"]
+    assert stored.identity == ("addresses", 1) and stored.values["label"] is None
+    assert join.rows[2].bindings["a"] == join.source
+    assert e.new.terminal[0].row.fact == 10
+
+
+def test_v20_fact_scoped_matches_shared_candidate_and_filter(case):
+    case.execute("insert into orders(id,customer,amount) values (30,1,99)")
+    new = ("with d as (select * from addresses where priority <> 2) " +
+           JOIN.format("where o.amount > 100").replace("addresses a", "d a"))
+    s, e = reconstruct(case, SIMPLE, new)
+    join, test = e.new.stages
+    kept, rejected = e.bases["addresses"]
+    assert list(kept.filters.values()) == [True] and list(rejected.filters.values()) == [False]
+    assert [join.matched(r, kept) for r in e.new.roots] == [True, False, True]
+    assert all(join.matched(r, rejected) is False for r in e.new.roots)
+    assert [r.bindings["a"] is kept for r in join.rows] == [True, False, True]
+    assert test.deaths == {r.id for r in join.rows}
+    # Five physical rows, one CTE casualty, six roots, three old terminals,
+    # three join children and edges, three predicate casualties.
+    assert e.retained == 24
+    assert cli(case, s, 24) == cli(case, s, 23, True)
+
+
+def test_exact_operands_null_origins_and_parquet(case):
+    case.execute("""
+        update orders set quantity=-123456789;
+        alter table addresses alter price type decimal(28,5);
+        update addresses set price=12345678901234567890123.45678 where priority=1
+    """)
+    path = case.root / "prices.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        db.sql("select * from addresses order by priority desc").write_parquet(str(path))
+    new = """with p as (select * from prices where priority = 1)
+        select o.region, sum(o.quantity * a.price) as revenue from orders o
+        left join p a on o.customer=a.customer group by o.region"""
+    case.execute("update orders set amount=1 where id=20")
+    s, e = reconstruct(case, SIMPLE, new, f"prices={path}")
+    cli(case, s, extra=("--parquet", f"prices={path}"))
+    product, miss = e.new.terminal
+    assert product.operands == (-123456789, Decimal("12345678901234567890123.45678"))
+    assert product.units == -123456789 * 1234567890123456789012345678
+    assert [c.witness for c in e.new.origins(product)] == [("orders", 0), ("orders", 0), ("prices", path.name, 1)]
+    assert e.new.origins(miss)[2].witness == e.new.stages[0].source and miss.units is None
+
+
+def test_count_membership_and_temporal_precision(case):
+    case.execute("""
+        alter table addresses alter updated type timestamp_ns;
+        update addresses set updated=timestamp_ns '2025-01-01 00:00:00.000000001' where priority=1;
+        update addresses set updated=timestamp_ns '2025-01-01 00:00:00.000000002' where priority=2
+    """)
+    old = SIMPLE.replace("sum(amount)", "count(region)")
+    new = JOIN.format("where a.updated > '2025-01-01 00:00:00.000000001' and o.amount <= 12.30").replace(
+        "sum(o.amount)", "count(*)")
+    case.execute("update orders set region=NULL")
+    s, e = reconstruct(case, old, new)
+    cli(case, s)
+    assert e.new.terminal[0].count_star and e.new.terminal[0].units == 1
+    assert e.old.terminal[0].operands == (None,) and e.old.terminal[0].units == 0
+    assert e.old.origins(e.old.terminal[0])[1].expression.kind == "expression"
+
+
+def test_v13_tiny_budget(case):
+    s, e = reconstruct(case, SIMPLE, JOIN.format(""))
+    assert e.retained == 12
+    assert cli(case, s, 1, True) == cli(case, s, e.retained)
+    same, empty = reconstruct(case, SIMPLE, SIMPLE)
+    assert empty.retained == 0
+    cli(case, same, 0)
+
+
+def test_high_fanout_budget(case):
+    case.execute("insert into addresses(customer) select 1 from range(200)")
+    new = JOIN.format("join addresses b on b.customer=o.customer")
+    case.queries(SIMPLE, new)
+    with snapshot(case.args()) as snap:
+        a, b = Query(SIMPLE, "old", snap, case.args()), Query(new, "new", snap, case.args())
+        s = run_phase1(a, prepare(a), b, prepare(b))
+    assert s.new_contributions[10, "a"].mult == 202**2
+    checked = cli(case, s)
+    for budget in (0, 1, 100, 2000):
+        assert cli(case, s, budget, True) == checked
+
+
+def test_check_b_and_c_reject_independent_corruption(case):
+    s, e = reconstruct(case, SIMPLE, JOIN.format("where a.priority is not null"))
+    trace = e.new
+    args = trace, s.changed_facts, s.scale
+    t = trace.terminal.pop()
+    with pytest.raises(ReplayError, match="^CHECK_B$") as error:
+        check_b(trace, s.new_contributions, s.changed_facts)
+    assert error.value.exit_code == 4
+    with pytest.raises(ReplayError, match="^CHECK_C$"):
+        check_c(*args)
+    trace.terminal.append(t)
+    check_b(trace, s.new_contributions, s.changed_facts)
+    check_c(*args)
+    join, test = trace.stages
+    # Reparent one survivor to its sibling's input, leaving totals unchanged.
+    original = test.rows[1]
+    test.rows[1] = original._replace(parent=test.rows[0].parent)
+    with pytest.raises(ReplayError, match="^CHECK_C$") as error:
+        check_c(*args)
+    assert error.value.exit_code == 4
+    test.rows[1] = original
+    check_c(*args)
+    join.outcomes[trace.roots[0].id] -= 1
+    with pytest.raises(ReplayError, match="^CHECK_C$"):
+        check_c(*args)
+    join.outcomes[trace.roots[0].id] += 1
+    test.deaths.clear()
+    with pytest.raises(ReplayError, match="^CHECK_C$"):
+        check_c(*args)
+
+
+def test_shared_physical_slice_and_stage_counts(case):
+    case.execute("""
+        create or replace table orders as select i id, i customer, 1 amount from range(1000) t(i);
+        create or replace table addresses as
+        select id customer, n priority, if(id<100 and n=2, 'West', 'East') as label
+        from orders cross join range(1,3) t(n);
+        create table copies as select id k from orders cross join range(2)
+    """)
+    sql = """with d as (select * from addresses qualify row_number() over
+        (partition by customer order by priority {})=1)
+        select d.label as region, sum(o.amount) as revenue from orders o
+        join copies c on c.k=o.id join d on o.customer=d.customer group by d.label"""
+    s, e = reconstruct(case, sql.format("asc"), sql.format("desc"))
+    assert len(s.old_contributions) == len(s.new_contributions) == 1000
+    assert s.changed_facts == set(range(100))
+    assert {k: len(v) for k, v in e.bases.items()} == {"orders": 100, "addresses": 200, "copies": 200}
+    assert e.old.stage_counts == e.new.stage_counts == [100, 200, 200]
+    assert e.retained == 2700
+    assert cli(case, s, e.retained) == cli(case, s, e.retained - 1, True)
+
+
+def test_role_specific_keys_and_predicates(case):
+    case.execute("""
+        update addresses set label='O''Brien  East' where priority=1;
+        update addresses set customer=2 where priority=2;
+        update orders set quantity=3-customer, amount=-12.30;
+        alter table orders alter id type hugeint;
+        update orders set id='170141183460469231731687303715884105727' where id=10
+    """)
+    sql = """select {}.label as region, sum(o.amount) as revenue from orders o
+        join addresses a on o.customer=a.customer join addresses b on o.quantity=b.customer
+        where o.amount < -12.29 and a.label <> 'Other' and b.label is not null group by {}.label"""
+    s, e = reconstruct(case, sql.format("a", "a"), sql.format("b", "b"))
+    assert s.changed_facts == {2**127-1, 20}
+    first, second, *_ = e.new.stages
+    candidate = e.bases["addresses"][0]
+    assert first.matched(e.new.roots[0], candidate)
+    assert not second.matched(first.rows[0], candidate)
+    for trace, role in [(e.old, "a"), (e.new, "b")]:
+        assert trace.origins(trace.terminal[0])[0].column.alias == role
+    changed = sql.format("b", "b").replace("a.label <> 'Other'", "a.label = 'O''Brien  East'")
+    s, e = reconstruct(case, SIMPLE, changed)
+    assert e.new.dropped == {20} and e.new.terminal[0].group == "W"
+    cli(case, s)
