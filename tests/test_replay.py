@@ -24,8 +24,7 @@ def reconstruct(case, old, new, *files):
         left, right = prepare(a), prepare(b)
         assert not any(t.harmful and t.affected for t in audit(a, left) + audit(b, right))
         summary = run_phase1(a, left, b, right)
-        evidence = run_phase2(a, left, b, right, summary)
-    return summary, evidence
+        return summary, run_phase2(a, left, b, right, summary)
 
 
 def cli(case, summary, limit=None, overflow=False, extra=()):
@@ -89,7 +88,12 @@ def test_v04_renamed_dedupe_competitors_and_harmless_class(case):
         assert sql[amount.expression.start:amount.expression.end] == "sum(o.amount)"
     assert len(e.bases["addresses"]) == 4
     assert list(e.bases["addresses"][3].filters.values()) == [None, None]
-    assert e.old.stages[0].operation.partitions[1][-1] is e.new.stages[0].operation.partitions[1][0]
+    old_dim, new_dim = e.old.stages[0].operation, e.new.stages[0].operation
+    assert old_dim.partitions[1][-1] is new_dim.partitions[1][0]
+    del old_dim.winners[1]
+    assert_only_c_fails(e.old, s.old_contributions, s)
+    new_dim.partitions[1][-1].ranks[new_dim.lookup.qualify] = 1
+    assert_only_c_fails(e.new, s.new_contributions, s)
 
 
 def test_v11_extension_vs_stored_null_and_partial_death(case):
@@ -99,15 +103,15 @@ def test_v11_extension_vs_stored_null_and_partial_death(case):
     join, test = e.new.stages
     assert e.new.dropped == {20} and e.new.stage_counts == [2, 3, 1]
     assert test.deaths == {join.rows[1].id, join.rows[2].id}
-    for row in join.rows[1:]:
-        assert test.outcomes[row.id] is None
+    assert all(test.outcomes[row.id] is None for row in join.rows[1:])
     stored = join.rows[1].bindings["a"]
     assert stored.identity == ("addresses", 1) and stored.values["label"] is None
     assert join.rows[2].bindings["a"] == join.source
     assert e.new.terminal[0].row.fact == 10
 
 
-def test_v20_fact_scoped_matches_shared_candidate_and_filter(case):
+@pytest.mark.parametrize("index,truth", [(0, False), (1, None)])
+def test_v20_fact_scoped_matches_shared_candidate_and_filter(case, index, truth):
     case.execute("insert into orders(id,customer,amount) values (30,1,99)")
     new = ("with d as (select * from addresses where priority <> 2) " +
            JOIN.format("where o.amount > 100").replace("addresses a", "d a"))
@@ -121,8 +125,9 @@ def test_v20_fact_scoped_matches_shared_candidate_and_filter(case):
     assert test.deaths == {r.id for r in join.rows}
     # Five physical rows, one CTE casualty, six roots, three old terminals,
     # three join children and edges, three predicate casualties.
-    assert e.retained == 24
-    assert cli(case, s, 24) == cli(case, s, 23, True)
+    assert e.retained == 24 and cli(case, s, 24) == cli(case, s, 23, True)
+    (kept, rejected)[index].filters[next(iter(kept.filters))] = truth
+    assert_only_c_fails(e.new, s.new_contributions, s)
 
 
 def test_exact_operands_null_origins_and_parquet(case):
@@ -166,20 +171,15 @@ def test_count_membership_and_temporal_precision(case):
 
 def test_v13_tiny_budget(case):
     s, e = reconstruct(case, SIMPLE, JOIN.format(""))
-    assert e.retained == 12
-    assert cli(case, s, 1, True) == cli(case, s, e.retained)
+    assert e.retained == 12 and cli(case, s, 1, True) == cli(case, s, 12)
     same, empty = reconstruct(case, SIMPLE, SIMPLE)
-    assert empty.retained == 0
-    cli(case, same, 0)
+    assert empty.retained == 0 and cli(case, same, 0)
 
 
 def test_high_fanout_budget(case):
     case.execute("insert into addresses(customer) select 1 from range(200)")
     new = JOIN.format("join addresses b on b.customer=o.customer")
-    case.queries(SIMPLE, new)
-    with snapshot(case.args()) as snap:
-        a, b = Query(SIMPLE, "old", snap, case.args()), Query(new, "new", snap, case.args())
-        s = run_phase1(a, prepare(a), b, prepare(b))
+    s, _ = reconstruct(case, SIMPLE, new)
     assert s.new_contributions[10, "a"].mult == 202**2
     checked = cli(case, s)
     for budget in (0, 1, 100, 2000):
@@ -280,8 +280,7 @@ def test_shared_physical_slice_and_stage_counts(case):
     assert s.changed_facts == set(range(100))
     assert {k: len(v) for k, v in e.bases.items()} == {"orders": 100, "addresses": 200, "copies": 200}
     assert e.old.stage_counts == e.new.stage_counts == [100, 200, 200]
-    assert e.retained == 2700
-    assert cli(case, s, e.retained) == cli(case, s, e.retained - 1, True)
+    assert e.retained == 2700 and cli(case, s, 2700) == cli(case, s, 2699, True)
 
 
 def test_role_specific_keys_and_predicates(case):

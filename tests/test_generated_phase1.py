@@ -81,6 +81,12 @@ def _run_property(verify):
     with TemporaryDirectory() as root:
         case = Case(Path(root))
 
+        from hypothesis import example
+        from tie_fixtures import PairFixture, QuerySpec
+        groups = QuerySpec("amount", "gate", "inner", False, False, False)
+
+        @example(PairFixture([(1, 1, None, 100, 1, True)], [], [(1, True, None, "East"), (1, True, None, "West")],
+                             "sum", groups, groups._replace(group_src="fact")))
         @given(pair_fixtures())
         @settings(max_examples=200)
         def check(pair):

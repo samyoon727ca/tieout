@@ -98,47 +98,53 @@ class Test(NamedTuple):
 
 def predicate(q: Query, p: Predicate) -> Test:
     op, raw = p.test.split(" ", 1)
-    dtype, value = p.column.type, raw
-    if op == "is":
-        return Test(p, op, raw)
-    if dtype == "BOOLEAN":
-        return Test(p, op, raw == "true")
-    if raw.startswith("'"):
-        value = raw[1:-1].replace("''", "'")
-        if dtype == "VARCHAR":
-            return Test(p, op, value)
-        row = q.snap.db.execute(f"SELECT {temporal('v')} FROM (SELECT ?::{dtype} v)", [value]).fetchone()
-        if row:
-            return Test(p, op, row[0])
-    return Test(p, op, Decimal(raw.replace(" ", "")))
+    dtype = p.column.type
+    if op == "is" or dtype == "BOOLEAN":
+        return Test(p, op, raw if op == "is" else raw == "true")
+    if not raw.startswith("'"):
+        return Test(p, op, Decimal(raw.replace(" ", "")))
+    value = raw[1:-1].replace("''", "'")
+    if dtype == "VARCHAR":
+        return Test(p, op, value)
+    sql = f"SELECT {temporal('v')} FROM (SELECT ?::{dtype} v)"
+    return Test(p, op, q.snap.db.execute(sql, [value]).fetchall()[0][0])
 
 
 @dataclass
 class Dimension:
     lookup: Lookup
+    candidates: list[Base]
+    tests: dict[Source, Test]
     partitions: dict[Any, list[Base]] = field(default_factory=dict)
     winners: dict[Any, tuple[Identity, ...]] = field(default_factory=dict)
 
-    def matches(self, key: Any) -> list[Base]:
-        rows = self.partitions.get(key, [])
-        return rows[:1] if self.lookup.qualify else rows
+
+def require(ok: bool) -> None:
+    if not ok:
+        raise ReplayError("CHECK_C")
 
 
-def dimension(q: Query, d: Lookup, bases: dict[str, list[Base]], budget: Budget) -> Dimension:
-    dim, name = Dimension(d), q.names[d.key.alias]
-    needed = {f.values[d.fact_key.name] for f in bases[q.fact]} - {None}
-    tests = {s: predicate(q, p) for s, p in q.filters.get(name, {}).items()}
-    for base in bases[d.relation]:
-        key = base.values[d.key.name]
+def dimension(q: Query, d: Lookup, roots: list["Row"], candidates: list[Base],
+              budget: Budget | None, tests: dict[Source, Test] | None = None) -> Dimension:
+    """Without a budget, rebuild from source and verify recorded outcomes without mutating them."""
+    name = q.names[d.key.alias]
+    if tests is None:
+        tests = {s: predicate(q, p) for s, p in q.filters.get(name, {}).items()}
+    dim = Dimension(d, candidates, tests)
+    needed = {r.value(d.fact_key) for r in roots} - {None}
+    for base in candidates:
+        key = base.values.get(d.key.name)
         if key not in needed:
             continue
         for span, test in tests.items():
-            if span not in base.filters:
-                truth = test.evaluate(base.values[test.condition.column.name])
+            truth = test.evaluate(base.values[test.condition.column.name])
+            if budget is None:
+                require(span in base.filters and base.filters[span] is truth)
+            elif span not in base.filters:
                 if truth is not True:
                     budget.charge()
                 base.filters[span] = truth
-            if base.filters[span] is not True:
+            if truth is not True:
                 break
         else:
             dim.partitions.setdefault(key, []).append(base)
@@ -148,19 +154,17 @@ def dimension(q: Query, d: Lookup, bases: dict[str, list[Base]], budget: Budget)
             # Stable passes preserve physical order within each rank.
             for col, direction, nulls in reversed(order):
                 desc = direction == "desc"
-                nulls_high = (nulls == "last") != desc
-
-                def sort_key(base: Base, column: str = col.name, high: bool = nulls_high) -> tuple[bool, Any]:
-                    val = base.values[column]
-                    return high if val is None else not high, val
-
-                rows.sort(key=sort_key, reverse=desc)
+                high = (nulls == "last") != desc
+                rows.sort(key=lambda b: ((b.values[col.name] is None) == high, b.values[col.name]), reverse=desc)
             previous = None
             for i, base in enumerate(rows, 1):
                 values = tuple(base.values[c.name] for c, _, _ in order)
                 if values != previous:
                     rank, previous = i, values
-                base.ranks[d.qualify] = rank
+                if budget is None:
+                    require(base.ranks.get(d.qualify) == rank)
+                else:
+                    base.ranks[d.qualify] = rank
             dim.winners[key] = tuple(b.identity for b in rows if b.ranks[d.qualify] == 1)
     return dim
 
@@ -199,7 +203,7 @@ class Stage:
         key = parent.value(op.lookup.fact_key)
         if op.lookup.qualify:
             return candidate.identity in op.winners.get(key, ())
-        return any(b.identity == candidate.identity for b in op.matches(key))
+        return any(b.identity == candidate.identity for b in op.partitions.get(key, []))
 
 
 class Terminal(NamedTuple):
@@ -257,7 +261,7 @@ def replay(q: Query, lookups: list[Lookup], bases: dict[str, list[Base]], scale:
     scan = next(s for s, (name, _) in q.scans.items() if name == q.fact)
     budget.charge(len(bases[q.fact]))
     roots = [Row(b.values[q.fact_key], scan, {q.base: b}, None) for b in bases[q.fact]]
-    stages = [Stage(d.join, dimension(q, d, bases, budget)) for d in lookups]
+    stages = [Stage(d.join, dimension(q, d, roots, bases[d.relation], budget)) for d in lookups]
     stages.extend(Stage(s, predicate(q, p)) for s, p in q.filters[""].items())
     inputs = roots
     for stage in stages:
@@ -273,7 +277,8 @@ def replay(q: Query, lookups: list[Lookup], bases: dict[str, list[Base]], scale:
                     continue
             else:
                 d = op.lookup
-                matches = op.matches(row.value(d.fact_key))
+                rows = op.partitions.get(row.value(d.fact_key), [])
+                matches = rows[:1] if d.qualify else rows
                 stage.outcomes[parent] = len(matches)
                 if matches or d.kind == "left":
                     budget.charge(2 * max(1, len(matches)))
@@ -304,10 +309,6 @@ def check_b(trace: Trace, expected: dict[tuple[int, str | None], State], changed
 
 
 def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
-    def require(ok: bool) -> None:
-        if not ok:
-            raise ReplayError("CHECK_C")
-
     q, inputs, stages, terminal = trace
     require(len({r.id[2] for r in inputs}) == len(inputs) == len(changed))
     require({r.fact for r in inputs} == changed)
@@ -320,8 +321,7 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
         if isinstance(op := stage.operation, Dimension):
             d, partitions = op.lookup, op.partitions.values()
             require(d.join == stage.source and q.joins.get(d.join) == (d.kind, d.fact_key, d.key))
-            for key, rows in op.partitions.items():
-                require(key is not None and all(b.values.get(d.key.name) == key for b in rows))
+            require(op == dimension(q, d, trace.roots, op.candidates, None, op.tests))
             require(len({b.identity for rows in partitions for b in rows}) == sum(map(len, partitions)))
         else:
             require(q.filters[""].get(stage.source) == op.condition)
