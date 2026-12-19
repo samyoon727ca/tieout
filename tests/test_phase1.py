@@ -14,7 +14,8 @@ from tieout.core.snapshot import snapshot
 def run_cli(case, *extra, **kwargs):
     run = case.cli(*extra, **kwargs)
     assert run.returncode == 4 and run.stderr == "" and not case.out.exists(), (run.stdout, run.stderr)
-    assert "Phase 1 summary (intermediate; checks B/C and reconciliation not implemented):" in run.stdout
+    assert "Phase 1 summary (intermediate; reconciliation pending):" in run.stdout
+    assert run.stdout.endswith("Check B: passed\nCheck C: passed\n")
     assert "Check A: passed\n" in run.stdout
     return run.stdout
 

@@ -44,6 +44,7 @@ class Query:
         self.scans: dict[Source, tuple[str, str]] = {}
         self.ctes: dict[str, dict[str, Column]] = {}
         self.inputs: dict[str, tuple[str, list[Predicate]]] = {}
+        self.filters: dict[str, dict[Source, Predicate]] = {}
         self.qualifies: dict[str, Source] = {}
         self.joins: dict[Source, tuple[str, Column, Column]] = {}
         self.partition: dict[str, str] = {}
@@ -152,7 +153,8 @@ class Query:
             self.scope[alias] = {n: Column(alias, n, t) for n, t in table.columns.items()}
         return alias
 
-    def select(self, root: bool) -> None:
+    def select(self, root: bool, scope: str = "") -> None:
+        self.filters[scope] = {}
         self.names: dict[str, str] = {}
         self.predicates: list[Predicate] = []
         self.scope: dict[str, dict[str, Column]] = {}
@@ -194,10 +196,10 @@ class Query:
                         valid = self.snap.db.execute(f"SELECT isfinite(TRY_CAST(? AS {col.type}))", [value]).fetchone()
                         self.require(valid == (True,), "TEMPORAL_LITERAL", literal)
             self.predicates.append(Predicate(col, suffix or self.text[test:self.i].strip()))
-            self.mark("predicate", start)
+            self.filters[scope][self.mark("predicate", start)] = self.predicates[-1]
 
     def dimension(self, name: str, at: int) -> None:
-        self.select(False)
+        self.select(False, name)
         self.inputs[name] = self.names[self.base], self.predicates
         self.require(name != self.fact and name not in self.ctes and all(n != name for n, _ in self.scans.values()), "CTE", at)
         if qualify := self.take(r"qualify row_number \( \) over \( partition by "):
@@ -248,11 +250,12 @@ class Query:
                             self.require(a.alias == self.base and b.alias != self.base and bool(re.fullmatch(DECIMAL, b.type)), "PRODUCT", start)
                             self.require(INTEGER.get(a.type, 39) + int(b.type[8:].split(",")[0]) <= 38, "PRECISION", start)
                 self.read(r"\) ")
-                self.mark("expression", start)
+                self.measure_span = self.mark("expression", start)
                 names &= self.alias() == measure
             else:
                 self.group_index = index
                 self.group = group = self.column()
+                self.group_span = self.sources[-1]
                 self.require(group.type == "VARCHAR", "GROUP_TYPE", start)
                 group_alias = self.alias() or group.binding or group.name
                 names &= group_alias == by
