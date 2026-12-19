@@ -73,8 +73,7 @@ def test_v04_renamed_dedupe_competitors_and_harmless_class(case):
     cli(case, s)
     assert s.changed_facts == {10}
     for trace, ids, ranks, group in [(e.old, [0, 2, 1], [1, 1, 3], "E"), (e.new, [1, 0, 2], [1, 2, 2], "W")]:
-        stage, = trace.stages
-        d = stage.operation
+        d = trace.stages[0].operation
         sql, span = trace.query.sql, d.lookup.qualify
         assert sql[span.start:span.end].startswith("qualify row_number()")
         assert [b.identity[-1] for b in d.partitions[1]] == ids
@@ -106,12 +105,11 @@ def test_v11_extension_vs_stored_null_and_partial_death(case):
     assert all(test.outcomes[row.id] is None for row in join.rows[1:])
     stored = join.rows[1].bindings["a"]
     assert stored.identity == ("addresses", 1) and stored.values["label"] is None
-    assert join.rows[2].bindings["a"] == join.source
-    assert e.new.terminal[0].row.fact == 10
+    assert join.rows[2].bindings["a"] == join.source and e.new.terminal[0].row.fact == 10
 
 
-@pytest.mark.parametrize("index,truth", [(0, False), (1, None)])
-def test_v20_fact_scoped_matches_shared_candidate_and_filter(case, index, truth):
+@pytest.mark.parametrize("corruption", ["kept", "rejected", "rejected_id"])
+def test_v20_fact_scoped_matches_shared_candidate_and_filter(case, corruption):
     case.execute("insert into orders(id,customer,amount) values (30,1,99)")
     new = ("with d as (select * from addresses where priority <> 2) " +
            JOIN.format("where o.amount > 100").replace("addresses a", "d a"))
@@ -123,16 +121,29 @@ def test_v20_fact_scoped_matches_shared_candidate_and_filter(case, index, truth)
     assert all(join.matched(r, rejected) is False for r in e.new.roots)
     assert [r.bindings["a"] is kept for r in join.rows] == [True, False, True]
     assert test.deaths == {r.id for r in join.rows}
-    # Five physical rows, one CTE casualty, six roots, three old terminals,
-    # three join children and edges, three predicate casualties.
+    # 5 physical rows, 1 CTE casualty, 6 roots, 3 old terminals, 3 join children+edges, 3 predicate casualties.
     assert e.retained == 24 and cli(case, s, 24) == cli(case, s, 23, True)
-    (kept, rejected)[index].filters[next(iter(kept.filters))] = truth
+    if corruption == "rejected_id":
+        rejected.identity = kept.identity
+        assert join.matched(e.new.roots[0], rejected) is True
+    else:
+        target, truth = (kept, False) if corruption == "kept" else (rejected, None)
+        target.filters[next(iter(kept.filters))] = truth
+    assert_only_c_fails(e.new, s.new_contributions, s)
+
+
+def test_check_c_rejects_missing_cte_filter_evidence(case):
+    new = "with d as (select * from addresses where priority is not null) " + JOIN.format("").replace("addresses a", "d a")
+    s, e = reconstruct(case, SIMPLE, new)
+    e.new.stages[0].operation.tests.clear()
+    for b in e.bases["addresses"]:
+        b.filters.clear()
     assert_only_c_fails(e.new, s.new_contributions, s)
 
 
 def test_exact_operands_null_origins_and_parquet(case):
     case.execute("""
-        update orders set quantity=-123456789;
+        update orders set quantity=-123456789, amount=if(id=20, 1, amount);
         alter table addresses alter price type decimal(28,5);
         update addresses set price=12345678901234567890123.45678 where priority=1
     """)
@@ -142,7 +153,6 @@ def test_exact_operands_null_origins_and_parquet(case):
     new = """with p as (select * from prices where priority = 1)
         select o.region, sum(o.quantity * a.price) as revenue from orders o
         left join p a on o.customer=a.customer group by o.region"""
-    case.execute("update orders set amount=1 where id=20")
     s, e = reconstruct(case, SIMPLE, new, f"prices={path}")
     cli(case, s, extra=("--parquet", f"prices={path}"))
     product, miss = e.new.terminal
@@ -178,12 +188,10 @@ def test_v13_tiny_budget(case):
 
 def test_high_fanout_budget(case):
     case.execute("insert into addresses(customer) select 1 from range(200)")
-    new = JOIN.format("join addresses b on b.customer=o.customer")
-    s, _ = reconstruct(case, SIMPLE, new)
+    s, _ = reconstruct(case, SIMPLE, JOIN.format("join addresses b on b.customer=o.customer"))
     assert s.new_contributions[10, "a"].mult == 202**2
     checked = cli(case, s)
-    for budget in (0, 1, 100, 2000):
-        assert cli(case, s, budget, True) == checked
+    assert all(cli(case, s, budget, True) == checked for budget in (0, 1, 100, 2000))
 
 
 @pytest.mark.parametrize("corruption", ["terminal", "parent", "matches", "deaths", "reorder", "wrong_key"])
@@ -200,8 +208,8 @@ def test_check_b_and_c_reject_independent_corruption(case, corruption):
             check_c(e.new, s.changed_facts, s.scale)
         return
     if corruption == "parent":
-        test = e.new.stages[1]
-        test.rows[1] = test.rows[1]._replace(parent=test.rows[0].parent)
+        rows = e.new.stages[1].rows
+        rows[1] = rows[1]._replace(parent=rows[0].parent)
     elif corruption == "matches":
         join.outcomes[e.new.roots[0].id] -= 1
     elif corruption == "deaths":
@@ -210,8 +218,7 @@ def test_check_b_and_c_reject_independent_corruption(case, corruption):
         first, second = join.rows
         original = first.id
         first.bindings["o"] = first.bindings.pop("o")
-        assert first.id not in (original, second.id)
-        assert first.id == e.new.terminal[0].row.id
+        assert first.id not in (original, second.id) and first.id == e.new.terminal[0].row.id
     else:
         join.rows[1].bindings["a"].values["customer"] = 2
         assert join.outcomes[e.new.roots[0].id] == 2
@@ -240,11 +247,8 @@ def test_check_c_rejects_invalid_root_without_joins(case, corruption):
 def test_check_c_rejects_duplicate_physical_witness(case, same_key):
     if not same_key:
         case.execute("update addresses set customer=2 where priority=2")
-    old = SIMPLE.replace("group by", "where id < 0 group by")
-    s, e = reconstruct(case, old, JOIN.format(""))
-    first, second = e.bases["addresses"]
-    second.identity = first.identity
-    # Across keys the fact IDs still distinguish the two stage rows.
+    s, e = reconstruct(case, SIMPLE.replace("group by", "where id < 0 group by"), JOIN.format(""))
+    e.bases["addresses"][1].identity = e.bases["addresses"][0].identity
     assert (e.new.terminal[0].row.id == e.new.terminal[1].row.id) is same_key
     assert_only_c_fails(e.new, s.new_contributions, s)
 
@@ -252,14 +256,11 @@ def test_check_c_rejects_duplicate_physical_witness(case, same_key):
 @pytest.mark.parametrize("terminal_only", [False, True])
 def test_check_c_rejects_duplicate_stage_identity_with_distinct_witnesses(case, terminal_only):
     s, e = reconstruct(case, SIMPLE, JOIN.format("join addresses b on b.customer=o.customer"))
-    terminals = e.new.terminal
+    t = e.new.terminal
     if terminal_only:
-        row = terminals[2].row
-        terminals[2] = terminals[2]._replace(row=row._replace(bindings=row.bindings.copy()))
-    # Reverse the two roles' insertion order without changing either alias's value.
-    bindings = terminals[2].row.bindings
-    bindings["a"] = bindings.pop("a")
-    assert terminals[2].row.id == terminals[1].row.id
+        t[2] = t[2]._replace(row=t[2].row._replace(bindings=t[2].row.bindings.copy()))
+    t[2].row.bindings["a"] = t[2].row.bindings.pop("a")
+    assert t[2].row.id == t[1].row.id
     assert_only_c_fails(e.new, s.new_contributions, s)
 
 
@@ -298,10 +299,8 @@ def test_role_specific_keys_and_predicates(case):
     assert s.changed_facts == {2**127-1, 20}
     first, second, *_ = e.new.stages
     candidate = e.bases["addresses"][0]
-    assert first.matched(e.new.roots[0], candidate)
-    assert not second.matched(first.rows[0], candidate)
-    for trace, role in [(e.old, "a"), (e.new, "b")]:
-        assert trace.origins(trace.terminal[0])[0].column.alias == role
+    assert first.matched(e.new.roots[0], candidate) and not second.matched(first.rows[0], candidate)
+    assert [t.origins(t.terminal[0])[0].column.alias for t in (e.old, e.new)] == ["a", "b"]
     changed = sql.format("b", "b").replace("a.label <> 'Other'", "a.label = 'O''Brien  East'")
     s, e = reconstruct(case, SIMPLE, changed)
     assert e.new.dropped == {20} and e.new.terminal[0].group == "W"

@@ -10,7 +10,7 @@ import duckdb
 from .frontend import DECIMAL, INTEGER, Column, Predicate, Query, Source
 from .phase1 import ABSENT, Phase1Summary, State, to_units
 from .preflight import Identity, Lookup
-from .snapshot import NAME
+from .snapshot import NAME, connect
 
 
 class ReplayError(ValueError):
@@ -107,7 +107,11 @@ def predicate(q: Query, p: Predicate) -> Test:
     if dtype == "VARCHAR":
         return Test(p, op, value)
     sql = f"SELECT {temporal('v')} FROM (SELECT ?::{dtype} v)"
-    return Test(p, op, q.snap.db.execute(sql, [value]).fetchall()[0][0])
+    try:
+        return Test(p, op, q.snap.db.execute(sql, [value]).fetchall()[0][0])
+    except duckdb.ConnectionException:
+        with connect() as db:
+            return Test(p, op, db.execute(sql, [value]).fetchall()[0][0])
 
 
 @dataclass
@@ -124,19 +128,16 @@ def require(ok: bool) -> None:
         raise ReplayError("CHECK_C")
 
 
-def dimension(q: Query, d: Lookup, roots: list["Row"], candidates: list[Base],
-              budget: Budget | None, tests: dict[Source, Test] | None = None) -> Dimension:
+def dimension(q: Query, d: Lookup, roots: list["Row"], candidates: list[Base], budget: Budget | None) -> Dimension:
     """Without a budget, rebuild from source and verify recorded outcomes without mutating them."""
     name = q.names[d.key.alias]
-    if tests is None:
-        tests = {s: predicate(q, p) for s, p in q.filters.get(name, {}).items()}
-    dim = Dimension(d, candidates, tests)
+    dim = Dimension(d, candidates, {s: predicate(q, p) for s, p in q.filters.get(name, {}).items()})
     needed = {r.value(d.fact_key) for r in roots} - {None}
     for base in candidates:
         key = base.values.get(d.key.name)
         if key not in needed:
             continue
-        for span, test in tests.items():
+        for span, test in dim.tests.items():
             truth = test.evaluate(base.values[test.condition.column.name])
             if budget is None:
                 require(span in base.filters and base.filters[span] is truth)
@@ -241,8 +242,7 @@ class Trace(NamedTuple):
     def origins(self, t: Terminal) -> list[Origin]:
         q, result = self.query, []
         for i, c in enumerate((q.group, *q.measure)):
-            base = t.row.bindings[c.alias]
-            name = q.names[c.alias]
+            base, name = t.row.bindings[c.alias], q.names[c.alias]
             source = q.group_span if i == 0 else q.measure_span
             result.append(Origin(source, c, q.inputs.get(name, (name, []))[0],
                                  base.identity if isinstance(base, Base) else base, t.row.value(c)))
@@ -319,12 +319,13 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
         require(isinstance(base, Base) and base.values[q.fact_key] == r.fact and type(r.fact) is int and r.parent is None)
     for stage in stages:
         if isinstance(op := stage.operation, Dimension):
-            d, partitions = op.lookup, op.partitions.values()
+            d = op.lookup
             require(d.join == stage.source and q.joins.get(d.join) == (d.kind, d.fact_key, d.key))
-            require(op == dimension(q, d, trace.roots, op.candidates, None, op.tests))
-            require(len({b.identity for rows in partitions for b in rows}) == sum(map(len, partitions)))
+            require(d.qualify == q.qualifies.get(q.names[d.key.alias]))
+            require(op == dimension(q, d, trace.roots, op.candidates, None))
+            require(len({b.identity for b in op.candidates}) == len(op.candidates))
         else:
-            require(q.filters[""].get(stage.source) == op.condition)
+            require(stage.source in q.filters[""] and op == predicate(q, q.filters[""][stage.source]))
         require(len({r.id for r in stage.rows}) == len(stage.rows))
         children, dead = iter(stage.rows), set()
         require(len(stage.outcomes) == len(inputs))
@@ -342,9 +343,8 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
             if not count:
                 dead.add(parent)
             for i in range(count):
-                bindings = row.bindings
-                if isinstance(op, Dimension):
-                    bindings = bindings | {d.key.alias: partition[i] if partition else d.join}
+                bindings = (row.bindings | {d.key.alias: partition[i] if partition else d.join}
+                            if isinstance(op, Dimension) else row.bindings)
                 child, expected = next(children, None), Row(row.fact, stage.source, bindings, parent)
                 require(child is not None and child == expected and child.id == expected.id)
         require(next(children, None) is None and stage.deaths == dead)
