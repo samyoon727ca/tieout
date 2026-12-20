@@ -121,7 +121,7 @@ group by d.b"""
     case.queries(SIMPLE, sql)
     assert case.reject(6) == "new:3:1 GROUP\n"
     case.queries(SIMPLE, sql.replace("d.b", "d.a"))
-    assert case.cli().returncode == 4
+    assert case.cli().returncode == 1
 
 def test_v15_original_slices(case):
     sql = DEDUPE.replace("\n", "\r\n")
@@ -171,7 +171,7 @@ def test_supported_queries_bind_in_duckdb(case, sql, measure):
     args = case.args()
     args.by, args.measure = "area" if sql == AREA else "region", measure
     case.queries(sql, sql)
-    assert case.cli("--by", args.by, "--measure", measure).returncode == 4
+    assert case.cli("--by", args.by, "--measure", measure).returncode == 0
     with snapshot(args) as snap:
         query = Query(sql, "old", snap, args)
         assert snap.db.execute(query.sql).fetchall()
@@ -209,7 +209,7 @@ def test_v14_catalog(case, ddl, reason):
 
 def test_default_text(case):
     case.execute("alter table orders add note varchar default 'GENERATED ALWAYS AS('")
-    assert case.cli().returncode == 4
+    assert case.cli().returncode == 0
 
 def test_v15_renamed_cte_key(case):
     sql = DEDUPE.replace("SELECT *", "SELECT a.customer AS key_col, label, price")

@@ -44,15 +44,22 @@ class Case:
                                   out=str(self.out), parquet=files, fact="orders.id",
                                   by="region", measure="revenue")
 
-    def cli(self, *extra, fact="orders.id", db="snap.duckdb", raw=False):
+    def cli(self, *extra, fact="orders.id", db="snap.duckdb", out=None, raw=False):
+        flags = ["--out", out] if out is not None else []
         return subprocess.run(
             [str(Path(sys.executable).with_name("tieout")), "old.sql", "new.sql", "--db", db, "--fact", fact,
-             "--by", "region", "--measure", "revenue", "--out", "review.duckdb", *extra],
+             "--by", "region", "--measure", "revenue", *flags, *extra],
+            cwd=self.root, capture_output=True, text=not raw, timeout=30, check=False,
+        )
+
+    def show(self, fact_id, review="review.duckdb", raw=False):
+        return subprocess.run(
+            [str(Path(sys.executable).with_name("tieout")), "show", str(review), "--fact", str(fact_id)],
             cwd=self.root, capture_output=True, text=not raw, timeout=30, check=False,
         )
 
     def reject(self, status, *extra, **kwargs):
-        run = self.cli(*extra, **kwargs)
+        run = self.cli(*extra, out="review.duckdb", **kwargs)
         assert run.returncode == status, (run.stdout, run.stderr)
         assert run.stdout == "" and run.stderr and "Traceback" not in run.stderr
         assert not self.out.exists()

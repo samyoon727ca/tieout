@@ -14,10 +14,10 @@ group by d.place"""
 
 
 def check(case, status, *flags):
-    run = case.cli(*flags)
+    run = case.cli(*flags, out="review.duckdb" if status == 3 else None)
     assert run.returncode == status, (run.stdout, run.stderr)
     assert not run.stderr and not case.out.exists()
-    assert ("Phase 1 summary" in run.stdout) == (status == 4)
+    assert ("Phase 1 summary" in run.stdout) == (status in (0, 1))
     return run.stdout
 
 
@@ -80,7 +80,7 @@ def test_v06_filtered_winner_classes(case):
     sql = WINDOW.replace("addresses", "addresses where priority > 0").replace(
         "group by", "where o.id <> 30 group by")
     case.queries(sql, SIMPLE)
-    report = check(case, 4)
+    report = check(case, 1)
     assert report.count("Warning: latent harmful tie") == 3
     assert report.index("partition='3'") < report.index("partition='10'") < report.index("partition=NULL")
     assert report.count("affected facts=0") == 3
@@ -115,7 +115,7 @@ def test_v06_original_order(case, order, ids):
 def test_v06_two_required_occurrences(case):
     sql = WINDOW.replace("left join", "join").replace("group by", "join d e on e.k=o.id group by")
     case.queries(SIMPLE, sql)
-    report = check(case, 4)
+    report = check(case, 1)
     assert "latent harmful tie" in report and "Harmless winner class" in report
     case.execute("insert into addresses(customer, label) values (10, 'X'), (10, 'Y')")
     report = check(case, 3)
@@ -133,7 +133,7 @@ def test_v06_left_misses(case):
         where a.price is null group by""")
     case.queries(sql, SIMPLE)
     # Only customer 2 survives. Its LEFT miss has no dependency on partition 1.
-    assert "latent harmful tie" in check(case, 4)
+    assert "latent harmful tie" in check(case, 1)
     case.execute("update addresses set price = NULL where priority=1")
     assert "affected facts=1" in check(case, 3)
     sql = WINDOW.replace("group by", "left join d e on e.k=o.id group by")
@@ -177,7 +177,7 @@ def test_v09_filtered_lookups(case):
                    where label='O''Brien  East') """ + ORDINARY.replace(
         "addresses", "prices").replace("a.price", "a.cost")
     case.queries(filtered, ORDINARY.replace("group by", "where a.priority = 1 group by"))
-    check(case, 4)
+    check(case, 1)
     case.execute("insert into addresses(customer, label) values (1, 'O''Brien  East')")
     assert "old:" in case.reject(6)
 
@@ -186,7 +186,7 @@ def test_v09_filtered_lookups(case):
 def test_v09_ordinary_fanout(case, expr):
     sql = ORDINARY.replace("sum(a.price)", expr)
     case.queries(sql, sql)
-    check(case, 4)
+    check(case, 0)
 
 
 def test_v09_second_ordinary_lookup_with_dimension_measure(case):
@@ -206,12 +206,12 @@ def test_v09_second_ordinary_lookup_with_dimension_measure(case):
         case.queries(old, sql.replace("\nJOIN addresses a", "\nLEFT JOIN addresses a"))
         assert case.reject(6) == "new:3:1 MANY_VALUED_LOOKUP\n"
         case.queries(old, sql.replace("WHERE p.priority=1", "WHERE p.priority=1 AND a.priority=2"))
-        check(case, 4)
+        check(case, 1)
 
     for expr in ("SUM(o.amount)", "COUNT(*)", "COUNT(o.amount)"):
         old = SIMPLE.replace("sum(amount)", "count(*)") if expr.startswith("COUNT") else SIMPLE
         case.queries(old, two_lookups.replace("SUM(p.price)", expr))
-        check(case, 4)
+        check(case, 1)
 
     # Deduped joins remain exempt, while any ordinary join under a dimension measure is checked.
     deduped_and_ordinary = WINDOW.replace("sum(o.amount)", "sum(d.price)").replace(
@@ -226,7 +226,7 @@ def test_v09_second_ordinary_lookup_with_dimension_measure(case):
         "group by d.place", "join addresses p on p.customer = o.customer where p.priority = 1 group by o.region"
     )
     case.queries(SIMPLE, ordinary_and_deduped)
-    assert "Harmless winner class" in check(case, 4)
+    assert "Harmless winner class" in check(case, 1)
 
 
 @pytest.mark.parametrize("collation", ["NOCASE", "NOACCENT", "NFC", "POSIX", "C"])
@@ -245,7 +245,7 @@ def test_v09_collated_join_keys_rejected(case, collation):
             assert sorted(snap.db.execute(deduped).fetchall()) == [("E", 4), ("W", 5)]
     # Unreferenced collated columns do not block queries that avoid them.
     case.queries(SIMPLE, SIMPLE)
-    check(case, 4)
+    check(case, 0)
     case.queries(SIMPLE, ORDINARY)
     assert case.reject(6) == "new:2:39 COLLATION\n"
     case.queries(SIMPLE, deduped)
@@ -271,7 +271,7 @@ def test_v09_dimension_collation_and_default_varchar_lookup(case):
         assert snap.db.execute(ORDINARY).fetchall() == [("E", 5)]
         assert snap.db.execute(deduped).fetchall() == [("W", 5)]
     case.queries(ORDINARY, deduped)
-    check(case, 4)
+    check(case, 1)
     case.execute("insert into addresses values ('a', 'W', NULL, 3, 6.00)")
     case.queries(SIMPLE, ORDINARY)
     assert case.reject(6) == "new:2:1 MANY_VALUED_LOOKUP\n"

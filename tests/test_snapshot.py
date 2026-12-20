@@ -15,12 +15,12 @@ from tieout.core.snapshot import VERSIONS, connect, local, snapshot
 def test_v16_validation_only(case):
     files = [case.db, case.old, case.new]
     original = [p.read_bytes() for p in files]
-    run = case.cli("--unit", "$")
-    assert run.returncode == 4, run.stderr
-    assert not run.stderr and run.stdout.startswith("Phase 1 summary (")
+    run = case.cli("--unit", "$", out="review.duckdb")
+    assert run.returncode == 0, run.stderr
+    assert not run.stderr and run.stdout.startswith("Phase 1 summary: ")
     assert VERSIONS == (tieout.__version__, duckdb.__version__, sqlglot.__version__)
     assert str(VERSIONS) in run.stdout and "'orders': (2," in run.stdout
-    assert [p.read_bytes() for p in files] == original and not case.out.exists()
+    assert [p.read_bytes() for p in files] == original and case.out.exists()
 
 def test_v16_reorder(case):
     def capture(name="orders"):
@@ -50,7 +50,7 @@ def test_v16_input_change(case):
 
 def test_v16_refusal(case):
     case.out.write_bytes(b"preserve me")
-    run = case.cli()
+    run = case.cli(out="review.duckdb")
     assert run.returncode == 2 and not run.stdout and run.stderr == "OUTPUT_EXISTS\n"
     assert case.out.read_bytes() == b"preserve me"
 
@@ -89,9 +89,9 @@ def test_v19_parquet(case):
         assert table.fingerprint(snap.db)[0] == 2
     sql = SIMPLE.replace("orders", "sales")
     case.queries(sql, sql)
-    run = case.cli("--parquet", registration, fact="sales.id")
-    assert run.returncode == 4 and run.stderr == "" and "'sales': (2," in run.stdout
-    assert path.read_bytes() == original and not case.out.exists()
+    run = case.cli("--parquet", registration, fact="sales.id", out="review.duckdb")
+    assert run.returncode == 0 and run.stderr == "" and "'sales': (2," in run.stdout
+    assert path.read_bytes() == original and case.out.exists()
 
 @pytest.mark.parametrize("bad", ["s3://bucket/input", "https://example.invalid/x", "file:///tmp/x",
                                  "//host/share", "*.parquet", "files[1]", "orders?.db"])

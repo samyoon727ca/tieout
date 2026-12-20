@@ -11,12 +11,11 @@ from tieout.core.preflight import prepare
 from tieout.core.snapshot import snapshot
 
 
-def run_cli(case, *extra, **kwargs):
+def run_cli(case, *extra, status=1, **kwargs):
     run = case.cli(*extra, **kwargs)
-    assert run.returncode == 4 and run.stderr == "" and not case.out.exists(), (run.stdout, run.stderr)
-    assert "Phase 1 summary (intermediate; reconciliation pending):" in run.stdout
-    assert run.stdout.endswith("Check B: passed\nCheck C: passed\n")
-    assert "Check A: passed\n" in run.stdout
+    assert run.returncode == status and run.stderr == "" and not case.out.exists(), (run.stdout, run.stderr)
+    assert "Phase 1 summary:" in run.stdout
+    assert "Check A: passed\n" in run.stdout and "Check B: passed\nCheck C: passed\n" in run.stdout
     return run.stdout
 
 
@@ -35,7 +34,7 @@ def test_v01_self_diff_and_alias_rewrites(case):
     for left, right, extra in ((SIMPLE, SIMPLE, ()), (old, old, ()), (old, rewritten, ()),
                                (SIMPLE.replace("region,", "region as area,"), by_alias, ("--by", "area"))):
         case.queries(left, right)
-        out = run_cli(case, "--unit", "$", *extra)
+        out = run_cli(case, "--unit", "$", *extra, status=0)
         assert ": identical\n" in out and "Net $0.00\nGross $0.00\nChanged facts 0\nStructural-only facts 0\n" in out
         assert case.cli("--unit", "$", "--threads", "1", *extra, raw=True).stdout == case.cli("--unit", "$", "--threads", "4", *extra, raw=True).stdout
 
@@ -60,6 +59,7 @@ def test_v02_cancelling_equal_transfers_and_signed_gross(case):
         assert sorted(snap.db.execute(old_c).fetchall()) == sorted(snap.db.execute(new_c).fetchall())
     out = run_cli(case, "--unit", "$")
     assert ": changes detected\n" in out and "Net $0.00\nGross $300.00\nChanged facts 5\nStructural-only facts 0\n" in out
+    assert "Cohort 2:" not in out and "->" not in out and "Offset:" not in out
     assert "Group 'East' $0.00\nGroup 'West' $0.00\n" in out
     assert case.cli("--unit", "$", "--threads", "1", raw=True).stdout == case.cli("--unit", "$", "--threads", "4", raw=True).stdout
 
