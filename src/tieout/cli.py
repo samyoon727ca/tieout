@@ -55,7 +55,7 @@ def main() -> int:
                 summary = run_phase1(old, left, new, right)
                 try:
                     evidence = run_phase2(old, left, new, right, summary, args.evidence_budget)
-                    result = rec.reconcile(summary, evidence)
+                    result = rec.reconcile(summary, evidence, args.unit or "")
                 except ReplayError as error:
                     failure = error
         if result is not None and summary is not None and args.out is not None:

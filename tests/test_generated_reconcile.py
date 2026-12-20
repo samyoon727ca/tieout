@@ -1,32 +1,25 @@
 """Compare installed reports and ordered review contents against the fixture oracle."""
 from collections import Counter
 
+import tie_fixtures as fixtures
 from hypothesis import example, given, settings
 from test_generated_phase1 import load_pair, render_sql
 from test_reconcile import dump_artifact
-from tie_fixtures import (
-    Candidate,
-    PairFixture,
-    QuerySpec,
-    eval_ledger,
-    eval_side,
-    pair_fixtures,
-)
 
 
 def test_generated_conservation_and_determinism(case):
     seen = Counter()
-    addr = QuerySpec("amount", "addr", "none", False, False, False)
+    addr = fixtures.QuerySpec("amount", "addr", "none", False, False, False)
 
-    @example(PairFixture([(1, None, None, 123, 0, True)], [Candidate(1, x, 1, 0, True) for x in ("E", "W")],
+    @example(fixtures.PairFixture([(1, None, None, 123, 0, True)], [fixtures.Candidate(1, x, 1, 0, True) for x in ("E", "W")],
                          [], "sum", addr, addr))
-    @given(pair_fixtures())
+    @given(fixtures.pair_fixtures())
     @settings(max_examples=200)
     def check(pair):
         load_pair(case, pair)
         case.queries(render_sql(pair.old), render_sql(pair.new))
         scale = 2 if pair.family == "sum" and any(s.measure != "qty" for s in (pair.old, pair.new)) else 0
-        old, new = (eval_side(pair, s, scale) for s in (pair.old, pair.new))
+        old, new = (fixtures.eval_side(pair, s, scale) for s in (pair.old, pair.new))
         runs = []
         for threads in ("1", "4"):
             case.out.unlink(missing_ok=True)
@@ -40,7 +33,7 @@ def test_generated_conservation_and_determinism(case):
             if status == 3:
                 assert b"Active harmful tie" in report and not err
             return
-        _, same, changed, structural, gross, _, _, total = eval_ledger(*old, *new)
+        _, same, changed, structural, gross, _, _, total = fixtures.eval_ledger(*old, *new)
         assert status == int(not same) and not err and b"Unexplained 0" in report
         facts, cohorts = tables["fact_delta"], tables["cohort"]
         assert [f[0] for f in facts] == [e[0] for e in tables["evidence"]] == sorted(changed)

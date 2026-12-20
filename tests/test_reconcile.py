@@ -5,26 +5,15 @@ import pytest
 from conftest import SIMPLE
 from test_replay import reconstruct
 
+from tieout.core import reconcile as core
 from tieout.core.phase1 import Phase1Summary, State
-from tieout.core.reconcile import (
-    FactEvidence,
-    ReconcileError,
-    reconcile,
-    reconcile_evidence,
-    write_artifact,
-)
 from tieout.core.snapshot import connect
 
 
 def dump_artifact(path):
+    keys = {"meta": "key", "sources": "side, source_id", "cohort": "cohort_id", "fact_delta": "fact_id", "evidence": "fact_id", "partitions": "partition_id"}
     with connect(str(path), read_only=True) as db:
-        return {
-            "meta": db.execute("SELECT * FROM meta ORDER BY key").fetchall(),
-            "sources": db.execute("SELECT * FROM sources ORDER BY side, source_id").fetchall(),
-            "cohort": db.execute("SELECT * FROM cohort ORDER BY cohort_id").fetchall(),
-            "fact_delta": db.execute("SELECT * FROM fact_delta ORDER BY fact_id").fetchall(),
-            "evidence": db.execute("SELECT * FROM evidence ORDER BY fact_id").fetchall(),
-        }
+        return {table: db.execute(f"SELECT * FROM {table} ORDER BY {key}").fetchall() for table, key in keys.items()}
 
 
 def test_v07_billing_shipping_role_swap_identical_witnesses(case):
@@ -82,7 +71,7 @@ def test_v17_thousand_facts_single_cohort(case):
                timestamp '2025-01-01 00:00:00' + interval (id * 2 + n) minute as updated_at
         from orders cross join range(1, 3) t(n);
     """)
-    tpl = ("with a as (select customer, label from addresses qualify row_number() over (partition by customer order by {} desc)=1) "
+    tpl = ("with a as (select customer, label from addresses where aid > 0 qualify row_number() over (partition by customer order by {} desc)=1) "
            "select a.label as region, sum(o.amount) as revenue from orders o join a on o.customer=a.customer group by a.label")
     case.queries(tpl.format("created_at"), tpl.format("updated_at"))
     run = case.cli("--unit", "$", out="review.duckdb")
@@ -95,6 +84,23 @@ def test_v17_thousand_facts_single_cohort(case):
     sig = tables["cohort"][0][4]
     for forbidden in ("1000", "2049", "1.25", "East", "West", "2025-01-01"):
         assert forbidden not in sig
+    assert "WITNESS_DIFF" in sig and "ORIGIN_CHANGE" not in sig
+
+    # All facts now share one large partition, including a harmless tie and a filtered row.
+    case.out.unlink()
+    case.execute("""update orders set customer=1;
+        create or replace table addresses as select 1 customer, i aid, if(i<128,'E','W') as label,
+        i<128 as created_at, i>=128 as updated_at from range(256) t(i)""")
+    assert case.cli(out=case.out).returncode == 1
+    tables = dump_artifact(case.out)
+    assert len(tables["partitions"]) == 2 and len(tables["evidence"]) == 1050
+    for _, events in tables["partitions"]:
+        assert events.count('"Competitor"') == 255 and events.count('"Filtered"') == 1
+    assert all(data.count('["addresses",') == 4 for _, data in tables["evidence"])
+    assert case.show(1000).stdout.count("Competitor:") == 510
+    with connect(str(case.out)) as db:
+        db.execute("DELETE FROM partitions")
+    assert case.show(1000).stderr == "INVALID_ARTIFACT\n"
 
 
 def test_offsets_sorting_and_exit_codes(case):
@@ -111,10 +117,9 @@ def test_offsets_sorting_and_exit_codes(case):
     assert "Net $0.00\nGross $50.00\nChanged facts 2\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in run.stdout
     assert "Offset: Cohort 1 and Cohort 2 have opposite group vectors" in run.stdout
     assert all(kind in run.stdout for kind in ("MULT_CHANGE", "WITNESS_DIFF", "STATE_CHANGE", "CASUALTY"))
-    meta = dict(dump_artifact(case.out)["meta"])
-    assert json.loads(meta["offsets"]) == [[1, 2]]
-    # Deterministic tie-breaking on equal gross ($25.00 each): canonical structural signature order.
-    cohorts = dump_artifact(case.out)["cohort"]
+    tables = dump_artifact(case.out)
+    assert json.loads(dict(tables["meta"])["offsets"]) == [[1, 2]]
+    cohorts = tables["cohort"]
     assert [(int(c[1]), c[4]) for c in cohorts] == sorted([(int(c[1]), c[4]) for c in cohorts], key=lambda x: (-x[0], x[1]))
 
     # Partial vector overlap must NOT report an offset.
@@ -135,18 +140,26 @@ def test_offsets_sorting_and_exit_codes(case):
 def test_uncovered_zero_gross_and_invariants(case):
     s = Phase1Summary(2, True, False, {"E": 0}, {"E": 0}, {(1, "E"): State(True, 1, 1, 0)}, {(1, "E"): State(True, 2, 2, 0)},
                       frozenset({1}), frozenset({1}), {1: 0}, {"E": 0}, 0, 0)
-    weak = {1: FactEvidence(0, "structural_change", (("STATE_CHANGE", "present_zero", "present_zero", "nonnull_inc"),), {"E": 0}, {})}
+    weak = {1: core.FactEvidence(0, "structural_change", (("STATE_CHANGE", "present_zero", "present_zero", "nonnull_inc"),), {"E": 0}, {})}
     for facts in (weak, {}):
-        with pytest.raises(ReconcileError, match=r"^Unexplained 0\.00 \(1 facts\)$") as err:
-            reconcile_evidence(s, facts)
+        with pytest.raises(core.ReconcileError, match=r"^Unexplained 0\.00 \(1 facts\)$") as err:
+            core.reconcile_evidence(s, facts)
         assert err.value.exit_code == 4
     nonzero = s._replace(gross=100, fact_gross={1: 100}, structural_only_facts=frozenset())
-    with pytest.raises(ReconcileError, match=r"^Unexplained 1\.00 \(1 facts\)$") as err:
-        reconcile_evidence(nonzero, {})
+    with pytest.raises(core.ReconcileError, match=r"^Unexplained 1\.00 \(1 facts\)$") as err:
+        core.reconcile_evidence(nonzero, {})
     assert err.value.exit_code == 4
-    with pytest.raises(ReconcileError, match="^RECONCILE_INVARIANT$"):
-        reconcile_evidence(s._replace(identical=True), weak)
-    assert not case.out.exists()
+    with pytest.raises(core.ReconcileError, match="^RECONCILE_INVARIANT$"):
+        core.reconcile_evidence(s._replace(identical=True), weak)
+    # Same witness union, role columns and total copies, but a different distribution of zeroes.
+    case.execute("update orders set amount=0")
+    tpl = ("with a as (select * from addresses where priority<={}), b as (select * from addresses where priority<={}) "
+           "select a.label as region, sum(o.amount) as revenue from orders o join a on a.customer=o.customer "
+           "join b on b.customer=o.customer group by a.label")
+    case.queries(tpl.format(1, 2), tpl.format(2, 1))
+    run = case.cli("--unit", "$", out=case.out)
+    assert run.returncode == 4 and not run.stderr and run.stdout.endswith("Unexplained $0.00 (1 facts)\n")
+    assert "Cohort" not in run.stdout and not case.out.exists()
 
 
 def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
@@ -192,7 +205,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     after_tamper = review.read_bytes()
     assert case.show(10482, review="r1.duckdb").returncode == 0 and review.read_bytes() == after_tamper
 
-    # Atomic no-overwrite: existing destination untouched both via CLI and direct write_artifact race.
+    # Atomic no-overwrite: existing destination untouched both via CLI and direct core.write_artifact race.
     sentinel = b"do not overwrite"
     case.out.write_bytes(sentinel)
     case.queries(old, new)
@@ -200,11 +213,11 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     case.out.unlink()
     summ, ev = reconstruct(case, old, new)
     case.out.write_bytes(sentinel)
-    rec = reconcile(summ, ev)
+    rec = core.reconcile(summ, ev)
     for result, error in ((rec, "OUTPUT_EXISTS"), (rec._replace(facts={}), "UNRECONCILED"),
                           (rec._replace(cohorts=()), "UNRECONCILED")):
         with pytest.raises(ValueError, match=error):
-            write_artifact(case.out, ev.old.query, ev.new.query, summ, result, [], {}, case.args())
+            core.write_artifact(case.out, ev.old.query, ev.new.query, summ, result, [], {}, case.args())
     assert case.out.read_bytes() == sentinel and not list(case.root.glob(".tieout-*"))
 
 
@@ -231,7 +244,7 @@ def test_malformed_artifacts_rejected(case):
         "CREATE MACRO evil(x) AS x + 1",
         "DROP TABLE meta; CREATE VIEW meta AS SELECT 'format' AS key, '\"tieout.review\"' AS value",
         "DROP TABLE evidence; CREATE TABLE evidence(fact_id BIGINT, categories_json VARCHAR, payload_json VARCHAR)",
-        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+        "UPDATE meta SET value = '1' WHERE key = 'schema_version'",
         "UPDATE meta SET value = '\"other\"' WHERE key = 'format'",
         "UPDATE meta SET value = '{\"check_a\":\"passed\",\"check_b\":\"failed\",\"check_c\":\"passed\",\"reconciled\":false}' WHERE key = 'checks'",
         "UPDATE meta SET value = '{bad json' WHERE key = 'summary'",
