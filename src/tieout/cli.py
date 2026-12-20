@@ -7,6 +7,7 @@ import duckdb
 from .core.frontend import INTEGER, Query
 from .core.phase1 import Phase1Error, Phase1Summary, format_summary, run_phase1
 from .core.preflight import audit, prepare
+from .core.replay import ReplayError, run_phase2
 from .core.snapshot import NAME, VERSIONS, Fence, snapshot
 
 
@@ -40,8 +41,13 @@ def main() -> int:
                 print("PREFLIGHT_EXECUTION", file=sys.stderr)
                 return 4
             summary: Phase1Summary | None = None
+            failure = None
             if not any(t.harmful and t.affected for t in ties):
                 summary = run_phase1(old, left, new, right)
+                try:
+                    run_phase2(old, left, new, right, summary, args.evidence_budget)
+                except ReplayError as error:
+                    failure = error
         for tie in ties:
             if tie.harmful:
                 print(tie.diagnostic())
@@ -52,6 +58,10 @@ def main() -> int:
                 print(tie.diagnostic())
         print(format_summary(summary, args.unit or ""))
         print("Metadata", VERSIONS, fingerprints)
+        if failure:
+            print(failure)
+            return failure.exit_code
+        print("Check B: passed\nCheck C: passed")
         return 4
     except Phase1Error as error:
         print(error, file=sys.stderr)
