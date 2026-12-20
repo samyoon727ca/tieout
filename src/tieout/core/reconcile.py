@@ -29,6 +29,7 @@ TABLES = {
     "partitions": ("partition_id", "partition_id INTEGER, events_json VARCHAR"),
     "evidence": ("fact_id", "fact_id HUGEINT, payload_json VARCHAR"),
 }
+SCHEMA = "; ".join(f"CREATE TABLE {name} ({columns}, PRIMARY KEY ({pk}))" for name, (pk, columns) in TABLES.items())
 
 class ReconcileError(ReplayError): ...
 
@@ -44,7 +45,6 @@ class Cohort(NamedTuple):
     members: tuple[int, ...]
     signature: str
     vector: dict[str | None, int]
-    transfer: tuple[str | None, str | None] | None
 
 class Reconciliation(NamedTuple):
     cohorts: tuple[Cohort, ...]
@@ -72,6 +72,8 @@ class Observation:
         self.events: Events = []
         self.categories: set[Category] = set()
         self.witnesses: dict[tuple[Identity, ...], set[str]] = defaultdict(set)
+        self.columns: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        self.bound: dict[str, set[tuple[Identity, ...]]] = defaultdict(set)
         self.fates: dict[str, dict[Source, Fates]] = defaultdict(dict)
         self.groups: set[str | None] = set()
         self.contributors: set[str] = set()
@@ -148,16 +150,20 @@ def observe(trace: Trace, partitions: list[Events]) -> dict[int, Observation]:
         obs.results.add(t.units)
         obs.groups.add(t.group)
         membership: dict[str, Any] = {}
+        classes = {}
         for alias, base in t.row.bindings.items():
             # Record the canonical label once per binding. The partition holds the full class.
             membership[alias] = {"left_null_ext": span_ref(base)} if isinstance(base, Source) else base.identity
             if alias in joins and isinstance(base, Base):
                 dim = joins[alias]
-                cls = dim.winners.get(t.row.value(dim.lookup.fact_key), (base.identity,))
+                cls = classes[alias] = dim.winners.get(t.row.value(dim.lookup.fact_key), (base.identity,))
                 obs.witnesses[cls].add(span_ref(dim.lookup.join))
         obs.add("Terminal", q.measure_span, group=t.group, units=t.units, operands=list(map(value, t.operands)), membership=membership)
         for i, origin in enumerate(trace.origins(t)):
             role, c = "measure" if i else "group", origin.column
+            obs.columns[role].add((origin.relation, c.name))
+            if c.alias in classes:
+                obs.bound[role].add(classes[c.alias])
             obs.add("Origin " + role, origin.expression, occurrence=c.alias, relation=origin.relation,
                     column=c.name, witness=membership[c.alias], value=value(origin.value))
     return facts
@@ -180,8 +186,10 @@ def compare(old: Observation, new: Observation, queries: tuple[Query, Query]) ->
     if old.mult and new.mult:
         if old.mult != new.mult:
             cats.add(("MULT_CHANGE", "increase" if new.mult > old.mult else "decrease", *sorted(old.contributors | new.contributors)))
+        # A changed winner alone is a witness diff. Compare role bindings only for surviving classes.
+        shared = old.witnesses.keys() & new.witnesses.keys()
         for role in old.roles:
-            if old.roles[role][1:] != new.roles[role][1:]:
+            if old.columns[role] != new.columns[role] or shared & (old.bound[role] ^ new.bound[role]):
                 cats.add(("ORIGIN_CHANGE", role, *old.roles[role], *new.roles[role]))
         if old.form != new.form or old.results != new.results:
             result = "value_changed" if old.results != new.results else "same_value"
@@ -233,15 +241,10 @@ def reconcile_evidence(summary: Phase1Summary, facts: dict[int, FactEvidence], u
     cohorts = []
     for sig, members in groups.items():
         vec: Counter[str | None] = Counter()
-        directions = set()
         for f in members:
-            fd = facts[f].group_deltas
-            vec.update(fd)
-            if facts[f].movement_shape == "transfer_1_to_1":
-                directions.add((min(fd, key=fd.__getitem__), max(fd, key=fd.__getitem__)))
-        transfer = directions.pop() if len(directions) == 1 else None
+            vec.update(facts[f].group_deltas)
         cohorts.append(Cohort(sum(facts[f].gross for f in members), tuple(members), sig,
-                              {g: vec[g] for g in sorted(vec, key=group_key)}, transfer))
+                              {g: vec[g] for g in sorted(vec, key=group_key)}))
     cohorts.sort(key=lambda c: (-c.gross, c.signature))
     assigned = Counter(f for c in cohorts for f in c.members)
     assigned.update(missing)
@@ -258,8 +261,9 @@ def format_reconciliation(summary: Phase1Summary, rec: Reconciliation, unit: str
     lines = [f"Unexplained {format_amount(0, summary.scale, unit)} (0 facts)", "Check B: passed", "Check C: passed"]
     for i, c in enumerate(rec.cohorts, 1):
         ev = rec.facts[c.members[0]]
-        if c.transfer:
-            movement = "transfer " + " -> ".join(map(fmt_group, c.transfer))
+        # With exactly two groups, any opposing transfer reduces the net gain below gross.
+        if ev.movement_shape == "transfer_1_to_1" and len(c.vector) == 2 and max(c.vector.values()) == c.gross:
+            movement = "transfer " + " -> ".join(map(fmt_group, sorted(c.vector, key=c.vector.__getitem__)))
         elif c.gross:
             movement = "vector " + ", ".join(f"{fmt_group(g)} {format_amount(d, summary.scale, unit, signed=True)}" for g, d in c.vector.items())
         else:
@@ -269,10 +273,6 @@ def format_reconciliation(summary: Phase1Summary, rec: Reconciliation, unit: str
                      f"shape={ev.movement_shape} {movement} | {categories}")
     lines.extend(f"Offset: Cohort {a} and Cohort {b} have opposite group vectors" for a, b in rec.offsets)
     return "\n".join(lines)
-
-def schema(db: duckdb.DuckDBPyConnection) -> None:
-    for name, (pk, columns) in TABLES.items():
-        db.execute(f"CREATE TABLE {name} ({columns}, PRIMARY KEY ({pk}))")
 
 def write_artifact(dest: Path, old: Query, new: Query, summary: Phase1Summary, rec: Reconciliation,
                    ties: list[Tie], fingerprints: dict[str, tuple[int, str]], args: Namespace) -> None:
@@ -298,7 +298,7 @@ def write_artifact(dest: Path, old: Query, new: Query, summary: Phase1Summary, r
             tmp = Path(tmpdir) / "review.duckdb"
             with connect(str(tmp)) as db:
                 db.execute("SET enable_external_access=false; BEGIN")
-                schema(db)
+                db.execute(SCHEMA)
                 for name, batch in rows.items():
                     if batch:
                         db.executemany(f"INSERT INTO {name} VALUES ({','.join('?' * len(batch[0]))})", batch)
@@ -316,7 +316,7 @@ def show_fact(review_path: str, raw_fact: str) -> str:
     path = str(local(review_path)).replace("'", "''")
     try:
         with connect() as db:
-            schema(db)
+            db.execute(SCHEMA)
             db.execute(f"ATTACH '{path}' AS review (READ_ONLY, TYPE DUCKDB); SET enable_external_access=false")
             # Compare catalog definitions against a fresh schema before binding any stored objects.
             if any(db.execute(f"SELECT 1 FROM {catalog} WHERE database_name='review'").fetchall() for catalog in ("duckdb_views()", "duckdb_functions()")):

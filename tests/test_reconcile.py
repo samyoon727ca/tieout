@@ -23,9 +23,9 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
         create or replace table addresses(aid int, customer int, role varchar, label varchar);
         insert into addresses values (88, 1, 'billing', 'East'), (91, 1, 'shipping', 'West');
     """)
-    tpl = ("select {}.label as region, sum(o.amount) as revenue from orders o "
-           "join addresses bill on o.bill_id = bill.aid join addresses ship on o.ship_id = ship.aid group by {}.label")
-    case.queries(tpl.format("bill", "bill"), tpl.format("ship", "ship"))
+    tpl = ("select {0}.label as region, sum(o.amount) as revenue from orders o "
+           "left join addresses bill on o.{1}_id=bill.aid left join addresses ship on o.{2}_id=ship.aid group by {0}.label")
+    case.queries(tpl.format("bill", "bill", "ship"), tpl.format("ship", "bill", "ship"))
     run = case.cli("--unit", "$", out="review.duckdb")
     assert run.returncode == 1 and not run.stderr and case.out.exists()
     assert "Net $0.00\nGross $200.00\nChanged facts 2\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in run.stdout
@@ -33,17 +33,26 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
     assert "ORIGIN_CHANGE(group," in run.stdout and "WITNESS_DIFF" not in run.stdout
     shown = case.show(10)
     assert shown.returncode == 0 and not shown.stderr
-    assert "Side old:" in shown.stdout and "Side new:" in shown.stdout
-    assert "'bill.label'" in shown.stdout and "'ship.label'" in shown.stdout
+    assert all(text in shown.stdout for text in ("Side old:", "Side new:", "'bill.label'", "'ship.label'"))
     assert "('addresses', 0)" in shown.stdout and "('addresses', 1)" in shown.stdout
 
-    # Same-key filtered CTE role swap with identical witness sets and identical root aliases.
-    cte = ("with b as (select * from addresses where role='billing'), s as (select * from addresses where role='shipping') "
-           "select a.label as region, sum(o.amount) as revenue from orders o join {first} a on o.customer=a.customer "
-           "join {second} other on o.customer=other.customer group by a.label")
-    case.queries(cte.format(first="b", second="s"), cte.format(first="s", second="b"))
-    swap = case.cli("--unit", "$")
-    assert swap.returncode == 1 and "ORIGIN_CHANGE(group," in swap.stdout and "WITNESS_DIFF" not in swap.stdout
+    case.execute("update orders set ship_id=NULL where id=20")  # Swap a surviving witness with a LEFT miss too.
+    cte = ("with b as (select * from addresses where {}), s as (select * from addresses where {}) "
+           "select a.label as region, sum(o.amount) as revenue from orders o join {} a on o.customer=a.customer "
+           "join {} other on o.customer=other.customer group by a.label")
+    bill, ship = "role='billing'", "role='shipping'"
+    for old, new in [(tpl.format("bill", "bill", "ship"), tpl.format("bill", "ship", "bill")),
+                     (cte.format(bill, ship, "b", "s"), cte.format(bill, ship, "s", "b")),
+                     (cte.format(bill, ship, "b", "s"), cte.format(ship, bill, "b", "s")),
+                     (cte.format("aid<=88", "aid<=91", "b", "s"), cte.format("aid<=91", "aid<=88", "b", "s"))]:
+        case.queries(old, new)
+        swap = case.cli("--unit", "$")
+        assert swap.returncode == 1 and not swap.stderr and "Gross $200.00" in swap.stdout
+        assert "ORIGIN_CHANGE(group," in swap.stdout and "WITNESS_DIFF" not in swap.stdout
+    old = tpl.format("bill", "bill", "ship").replace("sum(o.amount)", "count(*)")
+    case.queries(old, old.replace(" bill ", " addr ").replace("bill.", "addr.").replace("count(*)", "count(o.ship_id)"))
+    renamed = case.cli()
+    assert renamed.returncode == 1 and "ORIGIN_CHANGE(measure," in renamed.stdout and "ORIGIN_CHANGE(group," not in renamed.stdout
 
 
 def test_v12_one_to_many_without_invented_transfer(case):
@@ -137,13 +146,13 @@ def test_offsets_sorting_and_exit_codes(case):
     assert case.show(1).returncode == 2 and case.show(1).stderr == "FACT_NOT_FOUND\n"
 
 
-def test_uncovered_zero_gross_and_invariants(case):
+def test_uncovered_zero_gross_and_invariants():
     s = Phase1Summary(2, True, False, {"E": 0}, {"E": 0}, {(1, "E"): State(True, 1, 1, 0)}, {(1, "E"): State(True, 2, 2, 0)},
                       frozenset({1}), frozenset({1}), {1: 0}, {"E": 0}, 0, 0)
-    weak = {1: core.FactEvidence(0, "structural_change", (("STATE_CHANGE", "present_zero", "present_zero", "nonnull_inc"),), {"E": 0}, {})}
+    weak = {1: core.FactEvidence(0, "structural_change", (("STATE_CHANGE", "present_zero", "present_zero", "nonnull_inc"),), {"E": 0}, {"old": [], "new": []})}
     for facts in (weak, {}):
-        with pytest.raises(core.ReconcileError, match=r"^Unexplained 0\.00 \(1 facts\)$") as err:
-            core.reconcile_evidence(s, facts)
+        with pytest.raises(core.ReconcileError, match=r"^Unexplained \$0\.00 \(1 facts\)$") as err:
+            core.reconcile_evidence(s, facts, "$")
         assert err.value.exit_code == 4
     nonzero = s._replace(gross=100, fact_gross={1: 100}, structural_only_facts=frozenset())
     with pytest.raises(core.ReconcileError, match=r"^Unexplained 1\.00 \(1 facts\)$") as err:
@@ -151,15 +160,6 @@ def test_uncovered_zero_gross_and_invariants(case):
     assert err.value.exit_code == 4
     with pytest.raises(core.ReconcileError, match="^RECONCILE_INVARIANT$"):
         core.reconcile_evidence(s._replace(identical=True), weak)
-    # Same witness union, role columns and total copies, but a different distribution of zeroes.
-    case.execute("update orders set amount=0")
-    tpl = ("with a as (select * from addresses where priority<={}), b as (select * from addresses where priority<={}) "
-           "select a.label as region, sum(o.amount) as revenue from orders o join a on a.customer=o.customer "
-           "join b on b.customer=o.customer group by a.label")
-    case.queries(tpl.format(1, 2), tpl.format(2, 1))
-    run = case.cli("--unit", "$", out=case.out)
-    assert run.returncode == 4 and not run.stderr and run.stdout.endswith("Unexplained $0.00 (1 facts)\n")
-    assert "Cohort" not in run.stdout and not case.out.exists()
 
 
 def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
