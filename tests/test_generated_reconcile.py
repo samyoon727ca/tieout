@@ -4,7 +4,7 @@ from collections import Counter
 import tie_fixtures as fixtures
 from hypothesis import example, given, settings
 from test_generated_phase1 import load_pair, render_sql
-from test_reconcile import dump_artifact
+from test_reconcile import compare_threads
 
 
 def test_generated_conservation_and_determinism(case):
@@ -20,13 +20,7 @@ def test_generated_conservation_and_determinism(case):
         case.queries(render_sql(pair.old), render_sql(pair.new))
         scale = 2 if pair.family == "sum" and any(s.measure != "qty" for s in (pair.old, pair.new)) else 0
         old, new = (fixtures.eval_side(pair, s, scale) for s in (pair.old, pair.new))
-        runs = []
-        for threads in ("1", "4"):
-            case.out.unlink(missing_ok=True)
-            r = case.cli("--threads", threads, out=case.out, raw=True)
-            runs.append((r.returncode, r.stdout, r.stderr, dump_artifact(case.out) if case.out.exists() else None))
-        assert runs[0] == runs[1]
-        status, report, err, tables = runs[0]
+        status, report, err, tables = compare_threads(case)
         seen[status] += 1
         if old is None or new is None:
             assert status in (3, 6) and tables is None

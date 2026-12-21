@@ -59,7 +59,9 @@ def test_v02_cancelling_equal_transfers_and_signed_gross(case):
         assert sorted(snap.db.execute(old_c).fetchall()) == sorted(snap.db.execute(new_c).fetchall())
     out = run_cli(case, "--unit", "$")
     assert ": changes detected\n" in out and "Net $0.00\nGross $300.00\nChanged facts 5\nStructural-only facts 0\n" in out
-    assert "Cohort 2:" not in out and "->" not in out and "Offset:" not in out
+    assert out.count("\nCohort ") == 2 and out.count("Offset:") == 1 and "Offset: Cohort 1 and Cohort 2" in out
+    assert "Cohort 1: gross $150.00 facts=3 shape=transfer_1_to_1(+,-) transfer 'West' -> 'East'" in out
+    assert "Cohort 2: gross $150.00 facts=2 shape=transfer_1_to_1(-,+) transfer 'East' -> 'West'" in out
     assert "Group 'East' $0.00\nGroup 'West' $0.00\n" in out
     assert case.cli("--unit", "$", "--threads", "1", raw=True).stdout == case.cli("--unit", "$", "--threads", "4", raw=True).stdout
 
@@ -67,6 +69,7 @@ def test_v02_cancelling_equal_transfers_and_signed_gross(case):
     signed = run_cli(case, "--unit", "$")
     assert "Net $0.00\nGross $325.25\nChanged facts 6\nStructural-only facts 0\n" in signed
     assert "Group 'North' +$25.25\nGroup 'South' -$25.25\n" in signed
+    assert signed.count("->") == 1 and "vector 'East' +$150.00, 'North' +$25.25, 'South' -$25.25, 'West' -$150.00" in signed
 
 
 def test_v08_null_zero_absence_fanout_and_count(case):

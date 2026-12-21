@@ -15,21 +15,31 @@ def dump_artifact(path):
     with connect(str(path), read_only=True) as db:
         return {table: db.execute(f"SELECT * FROM {table} ORDER BY {key}").fetchall() for table, key in keys.items()}
 
+def compare_threads(case, *extra):
+    runs = []
+    for threads in ("1", "4"):
+        case.out.unlink(missing_ok=True)
+        r = case.cli("--threads", threads, *extra, out=case.out, raw=True)
+        runs.append((r.returncode, r.stdout, r.stderr, dump_artifact(case.out) if case.out.exists() else None))
+    assert runs[0] == runs[1]
+    return runs[0]
+
+def changed(case, out=None):
+    run = case.cli("--unit", "$", out=out)
+    assert run.returncode == 1 and not run.stderr, (run.stdout, run.stderr)
+    return run.stdout
 
 def test_v07_billing_shipping_role_swap_identical_witnesses(case):
-    case.execute("""
-        create or replace table orders(id int, bill_id int, ship_id int, customer int, amount decimal(12,2));
+    case.execute("""create or replace table orders(id int, bill_id int, ship_id int, customer int, amount decimal(12,2));
         insert into orders values (10, 88, 91, 1, 120.00), (20, 88, 91, 1, 80.00);
-        create or replace table addresses as select * from (values (88,1,'billing','East'), (91,1,'shipping','West')) t(aid,customer,role,label);
-    """)
+        create or replace table addresses as select * from (values (88,1,'billing','East'), (91,1,'shipping','West')) t(aid,customer,role,label)""")
     tpl = ("select {0}.label as region, sum(o.amount) as revenue from orders o "
            "left join addresses bill on o.{1}_id=bill.aid left join addresses ship on o.{2}_id=ship.aid group by {0}.label")
     case.queries(tpl.format("bill", "bill", "ship"), tpl.format("ship", "bill", "ship"))
-    run = case.cli("--unit", "$", out="review.duckdb")
-    assert run.returncode == 1 and not run.stderr and case.out.exists()
-    assert "Net $0.00\nGross $200.00\nChanged facts 2\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in run.stdout
-    assert "Cohort 1: gross $200.00 facts=2 shape=transfer_1_to_1 transfer 'East' -> 'West'" in run.stdout
-    assert "ORIGIN_CHANGE(group," in run.stdout and "WITNESS_DIFF" not in run.stdout
+    report = changed(case, case.out)
+    assert case.out.exists() and "Net $0.00\nGross $200.00\nChanged facts 2\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in report
+    assert "Cohort 1: gross $200.00 facts=2 shape=transfer_1_to_1(-,+) transfer 'East' -> 'West'" in report
+    assert "ORIGIN_CHANGE(group," in report and "WITNESS_DIFF" not in report
     shown = case.show(10)
     assert shown.returncode == 0 and not shown.stderr
     assert all(text in shown.stdout for text in ("Side old:", "Side new:", "'bill.label'", "'ship.label'", "('addresses', 0)", "('addresses', 1)"))
@@ -44,43 +54,35 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
                      (cte.format(bill, ship, "b", "s"), cte.format(ship, bill, "b", "s")),
                      (cte.format("aid<=88", "aid<=91", "b", "s"), cte.format("aid<=91", "aid<=88", "b", "s"))]:
         case.queries(old, new)
-        swap = case.cli("--unit", "$")
-        assert swap.returncode == 1 and not swap.stderr and "Gross $200.00" in swap.stdout
-        assert "ORIGIN_CHANGE(group," in swap.stdout and "WITNESS_DIFF" not in swap.stdout
+        swap = changed(case)
+        assert "Gross $200.00" in swap and "ORIGIN_CHANGE(group," in swap and "WITNESS_DIFF" not in swap
     old = tpl.format("bill", "bill", "ship").replace("sum(o.amount)", "count(*)")
     case.queries(old, old.replace(" bill ", " addr ").replace("bill.", "addr.").replace("count(*)", "count(o.ship_id)"))
     renamed = case.cli()
     assert renamed.returncode == 1 and "ORIGIN_CHANGE(measure," in renamed.stdout and "ORIGIN_CHANGE(group," not in renamed.stdout
-
 
 def test_v12_one_to_many_without_invented_transfer(case):
     case.execute("""delete from orders where id=20; update orders set region='East', amount=10.00;
         create table splits as select * from (values (1,'North'), (1,'South')) t(customer,label)""")
     new = "select s.label as region, sum(o.amount) as revenue from orders o join splits s on o.customer = s.customer group by s.label"
     case.queries(SIMPLE, new)
-    run = case.cli("--unit", "$")
-    assert run.returncode == 1 and not run.stderr
-    assert "shape=one_to_many vector 'East' -$10.00, 'North' +$10.00, 'South' +$10.00" in run.stdout
-    assert "->" not in run.stdout
-
+    report = changed(case)
+    assert "->" not in report and "shape=one_to_many vector 'East' -$10.00, 'North' +$10.00, 'South' +$10.00" in report
 
 def test_v17_thousand_facts_single_cohort(case):
-    case.execute("""
-        create or replace table orders as
+    case.execute("""create or replace table orders as
         select i + 1000 as id, i + 1 as customer, cast((i + 1) * 1.25 as decimal(12,2)) as amount from range(1050) t(i);
         create or replace table addresses as
         select id - 999 as customer, id * 10 + n as aid, if(n = 1, 'East', 'West') as label,
                timestamp '2025-01-01 00:00:00' + interval (id * 2 + (2 - n)) minute as created_at,
                timestamp '2025-01-01 00:00:00' + interval (id * 2 + n) minute as updated_at
-        from orders cross join range(1, 3) t(n);
-    """)
+        from orders cross join range(1, 3) t(n)""")
     tpl = ("with a as (select customer, label from addresses where aid > 0 qualify row_number() over (partition by customer order by {} desc)=1) "
            "select a.label as region, sum(o.amount) as revenue from orders o join a on o.customer=a.customer group by a.label")
     case.queries(tpl.format("created_at"), tpl.format("updated_at"))
-    run = case.cli("--unit", "$", out="review.duckdb")
-    assert run.returncode == 1 and not run.stderr
-    assert "Changed facts 1050\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in run.stdout
-    assert "Cohort 1:" in run.stdout and "facts=1050" in run.stdout and "Cohort 2:" not in run.stdout
+    report = changed(case, case.out)
+    assert "Changed facts 1050\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in report
+    assert "Cohort 1:" in report and "facts=1050" in report and "Cohort 2:" not in report
     tables = dump_artifact(case.out)
     assert len(tables["cohort"]) == 1 and tables["cohort"][0][2] == 1050
     assert len(tables["fact_delta"]) == len(tables["evidence"]) == 1050
@@ -104,20 +106,16 @@ def test_v17_thousand_facts_single_cohort(case):
         db.execute("DELETE FROM partitions")
     assert case.show(1000).stderr == "INVALID_ARTIFACT\n"
 
-
 def test_offsets_sorting_and_exit_codes(case):
-    case.execute("""
-        create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), status varchar);
+    case.execute("""create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), status varchar);
         insert into orders values (1, 1, 'North', 25.00, NULL), (2, 2, 'North', 25.00, 'ok'), (3, 3, 'South', 10.00, 'ok');
-        create or replace table aux as select * from (values (1), (2), (2), (3)) t(customer);
-    """)
+        create or replace table aux as select * from (values (1), (2), (2), (3)) t(customer)""")
     new = "select o.region, sum(o.amount) as revenue from orders o join aux a on o.customer=a.customer where o.status = 'ok' group by o.region"
     case.queries(SIMPLE, new)
-    run = case.cli("--unit", "$", out="review.duckdb")
-    assert run.returncode == 1 and not run.stderr
-    assert "Net $0.00\nGross $50.00\nChanged facts 2\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in run.stdout
-    assert "Offset: Cohort 1 and Cohort 2 have opposite group vectors" in run.stdout
-    assert all(kind in run.stdout for kind in ("MULT_CHANGE", "WITNESS_DIFF", "STATE_CHANGE", "CASUALTY"))
+    report = changed(case, case.out)
+    assert "Net $0.00\nGross $50.00\nChanged facts 2\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in report
+    assert "Offset: Cohort 1 and Cohort 2 have opposite group vectors" in report
+    assert all(kind in report for kind in ("MULT_CHANGE", "WITNESS_DIFF", "STATE_CHANGE", "CASUALTY"))
     tables = dump_artifact(case.out)
     assert json.loads(dict(tables["meta"])["offsets"]) == [[1, 2]]
     cohorts = tables["cohort"]
@@ -125,10 +123,16 @@ def test_offsets_sorting_and_exit_codes(case):
 
     # Partial vector overlap must NOT report an offset.
     case.execute("insert into orders values (4, 4, 'South', 5.00, NULL); insert into aux values (4);")
-    partial = case.cli("--unit", "$")
-    assert partial.returncode == 1 and "Offset:" not in partial.stdout
+    assert "Offset:" not in changed(case)
 
-    # Clean self-diff exits 0 after A, B, C and reconciliation pass, and writes a valid empty-delta artifact.
+    # Two half-price South copies change multiplicity but leave the North offset intact.
+    case.execute("""delete from orders where id>2; update orders set region='South', amount=50 where id=2;
+        alter table orders add alt decimal(12,2) default 25;
+        create or replace table aux as select * from (values (2,'South'), (2,'South'), (2,'North')) t(customer,region)""")
+    case.queries(SIMPLE, new.replace("o.region", "a.region").replace("o.amount", "o.alt"))
+    zero = changed(case)
+    assert "Offset:" in zero and "vector 'North' +$25.00, 'South' $0.00" in zero
+
     case.out.unlink()
     case.queries(SIMPLE, SIMPLE)
     clean = case.cli("--unit", "$", out="review.duckdb")
@@ -136,7 +140,6 @@ def test_offsets_sorting_and_exit_codes(case):
     empty = dump_artifact(case.out)
     assert empty["cohort"] == [] and empty["fact_delta"] == [] and empty["evidence"] == [] and len(empty["sources"]) > 0
     assert case.show(1).returncode == 2 and case.show(1).stderr == "FACT_NOT_FOUND\n"
-
 
 def test_uncovered_zero_gross_and_invariants():
     s = Phase1Summary(2, True, False, {"E": 0}, {"E": 0}, {(1, "E"): State(True, 1, 1, 0)}, {(1, "E"): State(True, 2, 2, 0)},
@@ -152,7 +155,6 @@ def test_uncovered_zero_gross_and_invariants():
     assert err.value.exit_code == 4
     with pytest.raises(core.ReconcileError, match="^RECONCILE_INVARIANT$"):
         core.reconcile_evidence(s._replace(identical=True), weak)
-
 
 @pytest.mark.parametrize("old", [SIMPLE, "select a.label as region, sum(o.amount) as revenue from orders o join addresses a on o.customer=a.customer group by a.label"])
 def test_incomplete_zero_disappearance(case, old):
@@ -170,33 +172,31 @@ def test_incomplete_zero_disappearance(case, old):
             core.write_artifact(case.out, ev.old.query, ev.new.query, summary, rec._replace(facts={20: bad}), [], {}, case.args())
         assert err.value.exit_code == 4 and not case.out.exists()
 
-
 def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
-    case.execute("""
-        create or replace table orders(id hugeint, customer int, region varchar, amount decimal(12,2), status varchar);
+    case.execute("""create or replace table orders(id hugeint, customer int, region varchar, amount decimal(12,2), status varchar);
         insert into orders values (10482, 1, 'East', 612.00, 'ok'), (20, 2, 'North', 50.00, NULL),
+                                  (40, 4, 'West', 612.00, 'ok'), (50, 5, 'North', 50.00, 'ok'),
                                   ('170141183460469231731687303715884105727', 3, 'South', 10.00, 'ok');
         create or replace table addresses(aid int, customer int, label varchar, created int, updated int, active boolean);
         insert into addresses values (88, 1, 'East', 2, 1, true), (91, 1, 'West', 1, 2, true), (99, 1, 'Bad', 9, 9, false),
+                                     (60, 4, 'West', 2, 1, true), (61, 4, 'East', 1, 2, true),
+                                     (62, 2, 'North', 1, 1, true), (63, 5, 'North', 1, 1, true),
                                      (77, 3, 'South', 1, 1, true), (78, 3, 'South', 1, 1, true);
-    """)
+        create table copies as select * from (values (5), (5)) t(customer)""")
     old = ("with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by created desc)=1) "
            "select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer group by a.label")
-    new = old.replace("created", "updated").replace("group by", "where o.status = 'ok' group by")
-    case.queries(old, new)
-    r1 = case.cli("--unit", "$", "--threads", "1", out="r1.duckdb", raw=True)
-    r4 = case.cli("--unit", "$", "--threads", "4", out="r4.duckdb", raw=True)
-    assert r1.returncode == r4.returncode == 1 and r1.stdout == r4.stdout and r1.stderr == r4.stderr == b""
-    assert dump_artifact(case.root / "r1.duckdb") == dump_artifact(case.root / "r4.duckdb")
-
-    review = case.root / "r1.duckdb"
-    before = review.read_bytes()
-    s1 = case.show(10482, review="r1.duckdb")
-    assert s1.returncode == 0 and not s1.stderr and review.read_bytes() == before
+    new = old.replace("created", "updated").replace("group by", "left join copies c on o.customer=c.customer where o.status = 'ok' group by")
+    summ, ev = reconstruct(case, old, new)
+    status, report, err, tables = compare_threads(case, "--unit", "$")
+    assert status == 1 and not err and len(tables["cohort"]) == report.count(b"\nCohort ") == 4
+    assert json.loads(dict(tables["meta"])["offsets"]) == [[1, 2], [3, 4]] and report.count(b"Offset:") == 2
+    before = case.out.read_bytes()
+    s1 = case.show(10482)
+    assert s1.returncode == 0 and not s1.stderr and case.out.read_bytes() == before
     for needle in ("Fact 10482:", "Side old:", "Side new:", "'a.label'", "'sum(o.amount)'", "order by created desc", "order by updated desc",
                    "physical_identity=('addresses', 0)", "physical_identity=('addresses', 1)", "'aid': 88", "'aid': 91", "rank=1", "rank=2", "Filtered:", "physical_identity=('addresses', 2)"):
         assert needle in s1.stdout, (needle, s1.stdout)
-    s2 = case.show(20, review="r1.duckdb")
+    s2 = case.show(20)
     assert s2.returncode == 0 and "Casualty:" in s2.stdout and "truth='NULL'" in s2.stdout and "base_null:orders.status" in s2.stdout and "dropped=True" in s2.stdout
 
     # COUNT(*) row membership and HUGEINT fact ID inspection.
@@ -207,15 +207,12 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     assert sh.returncode == 0 and "count_star" in sh.stdout and "membership=" in sh.stdout and "dropped=True" in sh.stdout
 
     # Stored SQL is NEVER executed by show, even if SQL text contains DDL/INSTALL.
-    with connect(str(review)) as db:
+    with connect(str(case.out)) as db:
         db.execute("UPDATE meta SET value = ? WHERE key = 'sql'", [json.dumps({"old": "INSTALL httpfs; CREATE TABLE pwned(x INT)", "new": "DROP TABLE meta"})])
-    after_tamper = review.read_bytes()
-    assert case.show(10482, review="r1.duckdb").returncode == 0 and review.read_bytes() == after_tamper
+    sentinel = case.out.read_bytes()
+    assert case.show(10482).returncode == 0 and case.out.read_bytes() == sentinel
 
     # Atomic no-overwrite: existing destination untouched both via CLI and direct core.write_artifact race.
-    summ, ev = reconstruct(case, old, new)
-    sentinel = b"do not overwrite"
-    case.out.write_bytes(sentinel)
     assert case.cli(out="review.duckdb").returncode == 2 and case.out.read_bytes() == sentinel
     rec = core.reconcile(summ, ev)
     for result, error in ((rec, "OUTPUT_EXISTS"), (rec._replace(facts={}), "UNRECONCILED"),
@@ -224,6 +221,10 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
             core.write_artifact(case.out, ev.old.query, ev.new.query, summ, result, [], {}, case.args())
     assert case.out.read_bytes() == sentinel and not list(case.root.glob(".tieout-*"))
 
+def test_unsupported_link(case, monkeypatch):
+    (case.root / "sitecustomize.py").write_text("import errno, os\ndef fail(*args): raise OSError(errno.ENOTSUP, 'unsupported')\nos.link = fail\n")
+    monkeypatch.setenv("PYTHONPATH", str(case.root))
+    assert case.reject(2) == "OUTPUT_PUBLISH\n" and not list(case.root.glob(".tieout-*"))
 
 def test_malformed_artifacts_rejected(case):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
@@ -237,8 +238,7 @@ def test_malformed_artifacts_rejected(case):
         r = case.show(20, review=bad_path)
         assert r.returncode == 2 and r.stderr == "LOCAL_PATH\n"
 
-    corrupt = case.root / "corrupt.duckdb"
-    corrupt.write_bytes(b"not a duckdb file")
+    (case.root / "corrupt.duckdb").write_bytes(b"not a duckdb file")
     assert case.show(20, review="corrupt.duckdb").returncode == 2
 
     mutations = [

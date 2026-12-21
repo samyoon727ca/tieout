@@ -22,7 +22,7 @@ def main() -> int:
     parser.add_argument("--parquet", action="append", default=[])
     try:
         if sys.argv[1:2] == ["show"]:
-            show = argparse.ArgumentParser(prog="tieout show", allow_abbrev=False)
+            show = argparse.ArgumentParser(prog="tieout show", allow_abbrev=False, epilog="To compare a SQL file named show, use ./show.")
             show.add_argument("review")
             show.add_argument("--fact", required=True)
             args = show.parse_args(sys.argv[2:])

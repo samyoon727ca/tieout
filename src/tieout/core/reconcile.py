@@ -209,10 +209,9 @@ def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "") -> Rec
         shape = (("structural", "gain", "multi_gain"), ("loss", "mixed", "one_to_many"),
                  ("multi_loss", "many_to_one", "mixed"))[min(losses, 2)][min(gains, 2)]
         if losses == gains == 1 and len(delta) == 2 and sum(delta.values()) == 0:
-            shape = "transfer_1_to_1"
+            shape = "transfer_1_to_1(" + ",".join("-" if d < 0 else "+" for d in delta.values()) + ")"
         gross = max(sum(d for d in delta.values() if d > 0), -sum(d for d in delta.values() if d < 0))
-        facts[f] = FactEvidence(gross, shape, tuple(sorted(cats)), delta,
-                                {"old": left[f].events, "new": right[f].events, "states": rows})
+        facts[f] = FactEvidence(gross, shape, tuple(sorted(cats)), delta, {"old": left[f].events, "new": right[f].events, "states": rows})
     return reconcile_evidence(summary, facts, unit)._replace(partitions=tuple(partitions))
 
 def checked_states(events: Events, rows: Any, i: int, deltas: dict[str | None, int]) -> dict[str | None, State]:
@@ -255,15 +254,16 @@ def reconcile_evidence(summary: Phase1Summary, facts: dict[int, FactEvidence], u
     if missing or gross:
         raise ReconcileError(f"Unexplained {format_amount(gross, summary.scale, unit)} ({len(missing)} facts)")
     check_coverage(summary, facts)
-    offsets = tuple((i, j) for i, v in enumerate(cohorts, 1) for j, w in enumerate(cohorts, 1)
-                    if i < j and any(v.vector.values()) and v.vector == {g: -d for g, d in w.vector.items()})
+    vectors = [{g: d for g, d in c.vector.items() if d} for c in cohorts]
+    offsets = tuple((i, j) for i, v in enumerate(vectors, 1) for j, w in enumerate(vectors, 1)
+                    if i < j and v and v == {g: -d for g, d in w.items()})
     return Reconciliation(tuple(cohorts), offsets, facts)
 
 def format_reconciliation(summary: Phase1Summary, rec: Reconciliation, unit: str = "") -> str:
     lines = [f"Unexplained {format_amount(0, summary.scale, unit)} (0 facts)", "Check B: passed", "Check C: passed"]
     for i, c in enumerate(rec.cohorts, 1):
         ev = rec.facts[c.members[0]]
-        if ev.movement_shape == "transfer_1_to_1" and len(c.vector) == 2 and max(c.vector.values()) == c.gross:
+        if ev.movement_shape.startswith("transfer_1_to_1(") and len(c.vector) == 2 and max(c.vector.values()) == c.gross:
             movement = "transfer " + " -> ".join(map(fmt_group, sorted(c.vector, key=c.vector.__getitem__)))
         elif c.gross:
             movement = "vector " + ", ".join(f"{fmt_group(g)} {format_amount(d, summary.scale, unit, signed=True)}" for g, d in c.vector.items())
@@ -308,6 +308,8 @@ def write_artifact(dest: Path, old: Query, new: Query, summary: Phase1Summary, r
             os.link(tmp, dest)
     except FileExistsError as error:
         raise ValueError("OUTPUT_EXISTS") from error
+    except OSError as error:
+        raise ValueError("OUTPUT_PUBLISH") from error
     except duckdb.Error as error:
         raise ReconcileError("ARTIFACT_WRITE") from error
 
@@ -320,10 +322,9 @@ def show_fact(review_path: str, raw_fact: str) -> str:
             db.execute(SCHEMA)
             db.execute(f"ATTACH '{path}' AS review (READ_ONLY, TYPE DUCKDB); SET enable_external_access=false")
             # Compare catalog definitions against a fresh schema before binding any stored objects.
-            if any(db.execute(f"SELECT 1 FROM {catalog} WHERE database_name='review'").fetchall() for catalog in ("duckdb_views()", "duckdb_functions()")):
-                raise ValueError
             definitions = dict(db.execute("SELECT database_name, list(sql ORDER BY table_name) FROM duckdb_tables() GROUP BY 1").fetchall())
-            if definitions["memory"] != definitions["review"]:
+            if definitions["memory"] != definitions["review"] or any(
+                    db.execute(f"SELECT 1 FROM {catalog} WHERE database_name='review'").fetchall() for catalog in ("duckdb_views()", "duckdb_functions()")):
                 raise ValueError
             meta = {k: json.loads(v) for k, v in db.execute("SELECT * FROM review.main.meta").fetchall()}
             scale, unit = meta["contract"]["scale"], meta["contract"]["unit"]
