@@ -6,6 +6,7 @@ import tempfile
 from argparse import Namespace
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -15,13 +16,13 @@ from .frontend import Query, Source
 from .phase1 import ABSENT, Phase1Summary, State, format_amount, reassemble
 from .preflight import Identity, Tie
 from .replay import Base, Dimension, Evidence, ReplayError, Row, Test, Trace
-from .snapshot import VERSIONS, connect, local
+from .snapshot import NAME, VERSIONS, connect, local
 
 Category = tuple[str, ...]
 Events = list[tuple[str, str, dict[str, Any]]]
 Fates = dict[Identity, tuple[str, Source]]
 PRIMARY = frozenset({"CASUALTY", "WITNESS_DIFF", "MULT_CHANGE", "ORIGIN_CHANGE", "EXPR_CHANGE"})
-HEADER = {"format": "tieout.review", "schema_version": 2, "checks": {"check_a": "passed", "check_b": "passed", "check_c": "passed", "reconciled": True}}
+HEADER = {"format": "tieout.review", "schema_version": 3, "checks": {"check_a": "passed", "check_b": "passed", "check_c": "passed", "reconciled": True}}
 SCHEMA = """CREATE TABLE meta (key VARCHAR, value VARCHAR, PRIMARY KEY (key)); CREATE TABLE partitions (partition_id INTEGER, events_json VARCHAR, PRIMARY KEY (partition_id));
 CREATE TABLE sources (side VARCHAR, source_id INTEGER, kind VARCHAR, start_offset INTEGER, end_offset INTEGER, line INTEGER, col INTEGER, end_line INTEGER, end_col INTEGER, text VARCHAR, PRIMARY KEY (side, source_id));
 CREATE TABLE cohort (cohort_id INTEGER, gross VARCHAR, fact_count INTEGER, movement_shape VARCHAR, signature VARCHAR, vector_json VARCHAR, PRIMARY KEY (cohort_id));
@@ -44,6 +45,9 @@ class Reconciliation(NamedTuple):
     offsets: tuple[tuple[int, int], ...]
     facts: dict[int, FactEvidence]
     partitions: tuple[Events, ...] = ()
+def require(ok: bool, reason: str = "INCOMPLETE_EVIDENCE") -> None:
+    if not ok:
+        raise ReconcileError(reason)
 def span_ref(s: Source) -> str:
     return f"{s.kind} {s.side}:{s.line}:{s.column}-{s.end_line}:{s.end_column}"
 def group_key(g: str | None) -> tuple[bool, str]:
@@ -70,10 +74,10 @@ class Observation:
         self.results: set[int | None] = set()
         self.form = ("count_col" if q.measure else "count_star") if q.family == "count" else ("sum_product" if len(q.measure) == 2 else "sum_col")
         for role, span, cols in (("group", q.group_span, [q.group]), ("measure", q.measure_span, q.measure)):
-            names = sorted(f"{c.alias}@{q.names[c.alias]}:{q.inputs.get(q.names[c.alias], (q.names[c.alias], []))[0]}.{c.name}" for c in cols)
+            names = [f"{c.alias}@{q.names[c.alias]}:{q.inputs.get(q.names[c.alias], (q.names[c.alias], []))[0]}.{c.name}" for c in cols]
             self.roles[role] = (span_ref(span), *names)
             self.add(role.title() + " source", span, columns=names, form=self.form if role == "measure" else "column")
-        self.add("Fact", root.stage, physical_identity=root.id[2][0], dropped=dropped)
+        self.add("Fact", root.stage, occurrence=q.base, physical_identity=root.id[2][0], dropped=dropped)
     def add(self, kind: str, source: Source, **fields: Any) -> None:
         self.events.append((kind, span_ref(source), fields))
 def partition(dim: Dimension, key: Any, filtered: list[Base]) -> tuple[Events, Fates]:
@@ -91,6 +95,7 @@ def partition(dim: Dimension, key: Any, filtered: list[Base]) -> tuple[Events, F
             events.append(("Competitor", span_ref(d.qualify), dict(fields, rank=b.ranks[d.qualify])))
         else:
             events.append(("Candidate", span_ref(d.join), fields))
+    events[0][2]["counter_witnesses"] = [[ident, fate, span_ref(src)] for ident, (fate, src) in fates.items() if fate != "eligible"]
     return events, fates
 def observe(trace: Trace, partitions: list[Events]) -> dict[int, Observation]:
     q, inputs, stages, terminal = trace
@@ -104,15 +109,16 @@ def observe(trace: Trace, partitions: list[Events]) -> dict[int, Observation]:
             for b in op.candidates:
                 if any(b.filters.get(s, True) is not True for s in op.tests):
                     filtered[b.values[op.lookup.key.name]].append(b)
-            shared: dict[Any, tuple[int, Fates]] = {}
+            shared: dict[Any, tuple[int, Fates, str]] = {}
             for obs in facts.values():
                 key = obs.root.value(op.lookup.fact_key)
                 if key not in shared:
                     events, fates = partition(op, key, filtered[key])
-                    shared[key] = len(partitions), fates
+                    # Bind each fact to the complete shared occurrence, including every identity, rank and filter fate.
+                    shared[key] = len(partitions), fates, sha256(_j(events).encode()).hexdigest()
                     partitions.append(events)
-                index, obs.fates[op.lookup.relation][src] = shared[key]
-                obs.add("Lookup", src, partition_id=index)
+                index, obs.fates[op.lookup.relation][src], digest = shared[key]
+                obs.add("Lookup", src, occurrence=op.lookup.key.alias, partition_id=index, partition_sha256=digest)
         for r in inputs:
             obs, outcome = facts[r.fact], stage.outcomes[r.id]
             if isinstance(op, Dimension):
@@ -133,8 +139,7 @@ def observe(trace: Trace, partitions: list[Events]) -> dict[int, Observation]:
         obs.mult += 1
         obs.results.add(t.units)
         obs.groups.add(t.group)
-        membership: dict[str, Any] = {}
-        classes = {}
+        membership, classes = {}, {}
         for alias, base in t.row.bindings.items():
             membership[alias] = {"left_null_ext": span_ref(base)} if isinstance(base, Source) else base.identity
             if isinstance(base, Base) and (dim := joins.get(alias)):
@@ -171,7 +176,9 @@ def compare(old: Observation, new: Observation) -> set[Category]:
             cats.add(("EXPR_CHANGE", old.form, old.roles["measure"][0], new.form, new.roles["measure"][0], result))
     return cats
 def state_kind(s: State) -> str:
-    return "absent" if not s.present else "null" if s.value is None else "zero" if s.value == 0 else "nonzero"
+    return "absent" if not s.present else "null" if s.value is None else "present"
+def movement_gross(delta: dict[str | None, int]) -> int:
+    return max(sum(d for d in delta.values() if d > 0), -sum(d for d in delta.values() if d < 0))
 def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "") -> Reconciliation:
     partitions: list[Events] = []
     left, right = observe(evidence.old, partitions), observe(evidence.new, partitions)
@@ -189,75 +196,71 @@ def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "") -> Rec
         shape = (("structural", "gain", "multi_gain"), ("loss", "mixed", "one_to_many"), ("multi_loss", "many_to_one", "mixed"))[min(losses, 2)][min(gains, 2)]
         if losses == gains == 1 and len(delta) == 2 and sum(delta.values()) == 0:
             shape = "transfer_1_to_1(" + ",".join("-" if d < 0 else "+" for d in delta.values()) + ")"
-        gross = max(sum(d for d in delta.values() if d > 0), -sum(d for d in delta.values() if d < 0))
-        facts[f] = FactEvidence(gross, shape, tuple(sorted(cats)), delta, {"old": left[f].events, "new": right[f].events, "states": rows})
+        facts[f] = FactEvidence(movement_gross(delta), shape, tuple(sorted(cats)), delta, {"old": left[f].events, "new": right[f].events, "states": rows})
     return reconcile_evidence(summary, facts, unit, tuple(partitions))
-
-def checked_states(events: Events, rows: Any, i: int, deltas: dict[str | None, int]) -> dict[str | None, State]:
+def checked_states(events: Events, rows: Any, i: int, deltas: dict[str | None, int], side: str, fetch: Callable[[int], Any]) -> tuple[dict[str | None, State], Events]:
     states = {r[0]: State(*r[i]) for r in rows}
-    counts = Counter(fields["group"] for kind, _, fields in events if kind == "Terminal")
-    if ([e[0] for e in events[:3]] != ["Group source", "Measure source", "Fact"] or not events[2][2]["physical_identity"] or len(states) != len(rows)
-            or any(type(s.mult) is not int or type(s.nonnull) is not int for s in states.values()) or not deltas or deltas != {g: (b[3] or 0) - (a[3] or 0) for g, a, b in rows if a != b}
-            or counts != {g: s.mult for g, s in states.items() if s.present} or not counts and not any(e[0] == "Casualty" for e in events)):
-        raise ReconcileError("INCOMPLETE_SIDE")
-    return states
-def _ident(raw: Any) -> tuple[Any, ...]:
-    if isinstance(raw, (list, tuple)) and len(raw) in (2, 3) and all(type(x) is str and x for x in raw[:-1]) and type(raw[-1]) is int and raw[-1] >= 0:
-        return tuple(raw)
-    raise ReconcileError("INCOMPLETE_PARTITION")
-def checked_partitions(events: Any, side: str, fetch: Callable[[int], Any]) -> list[Any]:
-    def ok_rows(rows: Any) -> bool:
-        return isinstance(rows, (list, tuple)) and all(isinstance(e, (list, tuple)) and len(e) == 3 and isinstance(e[0], str) and isinstance(e[1], str) and isinstance(e[2], dict) for e in rows)
-    extra: list[Any] = []
-    seen: set[str] = set()
-    if not ok_rows(events):
-        raise ReconcileError("INCOMPLETE_PARTITION")
-    for _, ref, fields in (e for e in events if e[0] == "Lookup"):
-        pid = fields.get("partition_id")
-        if ref in seen or not ref.startswith(f"join {side}:") or type(pid) is not int or pid < 0 or not (part := fetch(pid)) or not ok_rows(part):
-            raise ReconcileError("INCOMPLETE_PARTITION")
-        seen.add(ref)
-        pkind, pref, header = part[0]
-        if pkind != "Partition" or pref != ref or not isinstance(header.get("occurrence"), str) or not header["occurrence"] or "key" not in header or not isinstance(header.get("winner_class"), (list, tuple)):
-            raise ReconcileError("INCOMPLETE_PARTITION")
-        winners = [_ident(w) for w in header["winner_class"]]
-        body = [(k, r, f, _ident(f.get("physical_identity"))) for k, r, f in part[1:]]
-        comps = [(r, f.get("rank"), i) for k, r, f, i in body if k == "Competitor"]
-        cands = [r for k, r, _, _ in body if k == "Candidate"]
-        filts = [(r, f.get("truth")) for k, r, f, _ in body if k == "Filtered"]
-        if (len(set(winners)) != len(winners) or len({i for *_, i in body}) != len(body) or len(comps) + len(cands) + len(filts) != len(body)
-                or any(not isinstance(f.get("values"), dict) or not f["values"] for _, _, f, _ in body) or (comps and cands) or bool(comps) != bool(winners)
-                or any(not r.startswith(f"qualify {side}:") or type(rank) is not int for r, rank, _ in comps) or len({r for r, _, _ in comps}) > 1
-                or any(r != ref for r in cands) or any(not r.startswith(f"predicate {side}:") or t not in ("FALSE", "NULL") for r, t in filts)
-                or [i for _, rank, i in comps if rank == 1] != winners or any(rank != n and (n == 1 or rank != comps[n - 2][1]) for n, (_, rank, _) in enumerate(comps, 1))
-                or any(type(ef.get("matches")) is not int or ef["matches"] != (1 if winners else len(cands)) for ek, er, ef in events if ek == "Join" and er == ref)):
-            raise ReconcileError("INCOMPLETE_PARTITION")
-        extra.extend(part)
-    if any(er not in seen for ek, er, _ in events if ek == "Join"):
-        raise ReconcileError("INCOMPLETE_PARTITION")
-    return extra
-def check_fates(categories: Any, observed: set[tuple[str, str]]) -> None:
-    if any(c[0] == "WITNESS_DIFF" and c[3] in ("outranked", "filtered_in_dim") and (("Competitor" if c[3] == "outranked" else "Filtered"), c[4]) not in observed for c in categories):
-        raise ReconcileError("INCOMPLETE_PARTITION")
-def check_coverage(summary: Phase1Summary, facts: dict[int, FactEvidence], partitions: tuple[Events, ...] = (), refs: set[str] | None = None) -> None:
-    observed: dict[int, set[tuple[str, str]]] = defaultdict(set)
-    for i, (side, ledger) in enumerate((("old", summary.old_contributions), ("new", summary.new_contributions)), 1):
-        actual: dict[tuple[int, str | None], State] = {}
-        for f, ev in facts.items():
-            events = ev.payload.get(side, [])
-            actual.update({(f, g): s for g, s in checked_states(events, ev.payload.get("states", ()), i, ev.group_deltas).items() if s.present})
-            extra = checked_partitions(events, side, lambda pid: partitions[pid] if pid < len(partitions) else ())
-            if refs is not None and any(r not in refs for _, r, _ in (*events, *extra)):
-                raise ReconcileError("INCOMPLETE_PARTITION")
-            observed[f].update((k, r) for k, r, x in extra if k == "Filtered" or (k == "Competitor" and x["rank"] > 1))
-        if actual != {key: s for key, s in ledger.items() if key[0] in facts and s.present}:
-            raise ReconcileError("INCOMPLETE_STATES")
-    for f, ev in facts.items():
-        check_fates(ev.categories, observed[f])
+    group, measure, fact = events[:3]
+    form, root = measure[2]["form"], fact[2]
+    require([group[0], measure[0], fact[0]] == ["Group source", "Measure source", "Fact"] and group[2]["form"] == "column")
+    arity = {"sum_col": 1, "sum_product": 2, "count_star": 0, "count_col": 1}[form]
+    require(len(group[2]["columns"]) == 1 and len(measure[2]["columns"]) == arity and all(type(e[2]["columns"]) is list for e in (group, measure)))
+    members: dict[str, Any] = {root["occurrence"]: [root["physical_identity"]]}
+    extra: Events = []
+    matches: dict[str, int] = {}
+    counts: Counter[str | None] = Counter()
+    stream = iter(events[3:])
+    for kind, ref, fields in stream:
+        if kind == "Lookup":
+            pid, alias = fields["partition_id"], fields["occurrence"]
+            require(ref not in matches and ref.startswith(f"join {side}:") and type(pid) is int and pid >= 0 and alias not in members)
+            part = fetch(pid)
+            pkind, pref, header = part[0]
+            require(pkind == "Partition" and pref == ref and alias == header["occurrence"] and fields["partition_sha256"] == sha256(_j(part).encode()).hexdigest())
+            observed = [[f["physical_identity"], "filtered_in_dim" if k == "Filtered" else "outranked", r] for k, r, f in part
+                        if k == "Filtered" or k == "Competitor" and f["rank"] > 1]
+            require(header["counter_witnesses"] == observed and list(header["winner_class"]) == [f["physical_identity"] for k, _, f in part if k == "Competitor" and f["rank"] == 1])
+            ids = header["winner_class"][:1] or [f["physical_identity"] for k, _, f in part if k == "Candidate"]
+            members[alias], matches[ref] = ids or [{"left_null_ext": ref}], len(ids)
+            extra.extend(part)
+            continue
+        if kind == "Join":
+            require(type(fields["matches"]) is int and fields["matches"] == matches[ref] and fields["kind_of_join"] in ("inner", "left") and bool(fields["parent"]))
+            continue
+        if kind == "Casualty":
+            require({"fatal", "truth", "null_origin", "parent", "value"} <= fields.keys())
+            continue
+        require(kind == "Terminal" and ref == measure[1])
+        row, args = fields["membership"], fields["operands"]
+        require(row.keys() == members.keys() and all(row[a] in ids for a, ids in members.items()))
+        require(type(args) is list and len(args) == arity and (fields["units"] is None or type(fields["units"]) is int))
+        counts[fields["group"]] += 1
+        for role, source, values in (("group", group, [fields["group"]]), ("measure", measure, args)):
+            for name, val in zip(source[2]["columns"], values, strict=True):
+                alias, _, relation, column = re.split(r"[@:.]", name)
+                expected = {"occurrence": alias, "relation": relation, "column": column, "witness": row[alias], "value": val}
+                require(tuple(next(stream, ())) == ("Origin " + role, source[1], expected))
+    identity = root["physical_identity"]
+    require(len(identity) in (2, 3) and all(type(x) is str and x for x in identity[:-1]) and type(identity[-1]) is int and identity[-1] >= 0)
+    require(root["dropped"] is (not counts) and len(states) == len(rows)
+            and all(type(s.mult) is int and type(s.nonnull) is int for s in states.values()) and bool(deltas) and deltas == {g: (b[3] or 0) - (a[3] or 0) for g, a, b in rows if a != b}
+            and counts == {g: s.mult for g, s in states.items() if s.present} and (bool(counts) or any(e[0] == "Casualty" for e in events)))
+    return states, extra
+def check_coverage(summary: Phase1Summary, facts: dict[int, FactEvidence], partitions: tuple[Events, ...], refs: set[str] | None = None) -> None:
+    try:
+        for i, (side, ledger) in enumerate((("old", summary.old_contributions), ("new", summary.new_contributions)), 1):
+            actual: dict[tuple[int, str | None], State] = {}
+            for f, ev in facts.items():
+                events = ev.payload[side]
+                states, extra = checked_states(events, ev.payload["states"], i, ev.group_deltas, side, partitions.__getitem__)
+                actual.update({(f, g): s for g, s in states.items() if s.present})
+                require(ev.gross == summary.fact_gross[f] and (refs is None or all(r in refs for _, r, _ in (*events, *extra))))
+            require(actual == {key: s for key, s in ledger.items() if key[0] in facts and s.present})
+    except (ValueError, KeyError, IndexError, AttributeError, TypeError) as error:
+        raise ReconcileError("INCOMPLETE_EVIDENCE") from error
 
 def reconcile_evidence(summary: Phase1Summary, facts: dict[int, FactEvidence], unit: str = "", partitions: tuple[Events, ...] = ()) -> Reconciliation:
-    if summary.identical != (summary.outputs_equal and not summary.changed_facts) or not facts.keys() <= summary.changed_facts:
-        raise ReconcileError("RECONCILE_INVARIANT")
+    require(summary.identical == (summary.outputs_equal and not summary.changed_facts) and facts.keys() <= summary.changed_facts, "RECONCILE_INVARIANT")
     groups: dict[str, list[int]] = defaultdict(list)
     for f, ev in sorted(facts.items()):
         if ev.payload and any(c[0] in PRIMARY for c in ev.categories):
@@ -272,10 +275,8 @@ def reconcile_evidence(summary: Phase1Summary, facts: dict[int, FactEvidence], u
     assigned = Counter(f for c in cohorts for f in c.members)
     missing = summary.changed_facts - assigned.keys()
     gross = sum(summary.fact_gross[f] for f in missing)
-    if sum(c.gross for c in cohorts) + gross != summary.gross or assigned + Counter(missing) != Counter(summary.changed_facts):
-        raise ReconcileError("CONSERVATION")
-    if missing or gross:
-        raise ReconcileError(f"Unexplained {format_amount(gross, summary.scale, unit)} ({len(missing)} facts)")
+    require(sum(c.gross for c in cohorts) + gross == summary.gross and assigned + Counter(missing) == Counter(summary.changed_facts), "CONSERVATION")
+    require(not missing and not gross, f"Unexplained {format_amount(gross, summary.scale, unit)} ({len(missing)} facts)")
     check_coverage(summary, facts, partitions)
     vectors = [{g: d for g, d in c.vector.items() if d} for c in cohorts]
     offsets = tuple((i, j) for i, v in enumerate(vectors, 1) for j, w in enumerate(vectors, 1) if i < j and v and v == {g: -d for g, d in w.items()})
@@ -294,8 +295,7 @@ def format_reconciliation(summary: Phase1Summary, rec: Reconciliation, unit: str
     return "\n".join(lines)
 def write_artifact(dest: Path, old: Query, new: Query, summary: Phase1Summary, rec: Reconciliation, ties: list[Tie], fingerprints: dict[str, tuple[int, str]], args: Namespace) -> None:
     assigned = {f: i for i, c in enumerate(rec.cohorts, 1) for f in c.members}
-    if not (rec.facts.keys() == assigned.keys() == summary.changed_facts):
-        raise ReconcileError("UNRECONCILED")
+    require(rec.facts.keys() == assigned.keys() == summary.changed_facts, "UNRECONCILED")
     check_coverage(summary, rec.facts, rec.partitions, {span_ref(s) for q in (old, new) for s in q.sources})
     contract = {"by": args.by, "fact": args.fact, "measure": args.measure, "family": old.family, "scale": summary.scale, "unit": getattr(args, "unit", None) or ""}
     meta = dict(HEADER, contract=contract, fingerprints=fingerprints, versions=VERSIONS, offsets=rec.offsets, sql={"old": old.sql, "new": new.sql}, ties=[t._asdict() for t in ties], summary={"gross": summary.gross, "net": summary.net, "changed_facts": len(rec.facts), "groups": list(summary.group_deltas.items())})
@@ -333,31 +333,35 @@ def show_fact(review_path: str, raw_fact: str) -> str:
             db.execute(f"{SCHEMA}; ATTACH '{path}' AS review (READ_ONLY, TYPE DUCKDB); SET enable_external_access=false")
             # Compare catalog definitions against a fresh schema before binding any stored objects.
             definitions = dict(db.execute("SELECT database_name, list(sql ORDER BY table_name) FROM duckdb_tables() GROUP BY 1").fetchall())
-            if definitions["memory"] != definitions["review"] or any(db.execute(f"SELECT 1 FROM {c} WHERE database_name='review'").fetchall() for c in ("duckdb_views()", "duckdb_functions()")):
-                raise ValueError
+            require(definitions["memory"] == definitions["review"] and not any(db.execute(f"SELECT 1 FROM {c} WHERE database_name='review'").fetchall() for c in ("duckdb_views()", "duckdb_functions()")))
             meta = {k: json.loads(v) for k, v in db.execute("SELECT * FROM review.main.meta").fetchall()}
-            scale, unit = meta["contract"]["scale"], meta["contract"]["unit"]
-            if (any(_j(meta[k]) != _j(v) for k, v in HEADER.items()) or type(scale) is not int or not 0 <= scale <= 38 or not isinstance(unit, str) or meta["contract"]["family"] not in ("sum", "count")
-                    or not (len(meta["versions"]) == 3 and meta["fingerprints"] and meta["summary"]) or not all(isinstance(meta["sql"][s], str) for s in ("old", "new"))):
-                raise ValueError
+            contract, summary, versions = meta["contract"], meta["summary"], meta["versions"]
+            scale, unit = contract["scale"], contract["unit"]
+            require(all(_j(meta[k]) == _j(v) for k, v in HEADER.items()) and type(scale) is int and 0 <= scale <= 38 and isinstance(unit, str))
+            require((contract["family"] == "sum" or contract["family"] == "count" and scale == 0) and all(re.fullmatch(NAME, contract[k]) for k in ("by", "measure")) and bool(re.fullmatch(rf"{NAME}\.{NAME}", contract["fact"])))
+            require(type(versions) is list and len(versions) == 3 and all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", v) for v in versions))
+            require(all(type(summary[k]) is int for k in ("gross", "net", "changed_facts")) and summary["gross"] >= abs(summary["net"]) and summary["changed_facts"] >= 0)
+            require(type(summary["groups"]) is list and all((g is None or type(g) is str) and type(d) is int for g, d in summary["groups"]))
+            require(bool(meta["fingerprints"]) and all(type(n) is int and n >= 0 and re.fullmatch("[0-9a-f]{64}", h) for n, h in meta["fingerprints"].values()))
+            require(all(type(meta["sql"][s]) is str and meta["sql"][s].strip() for s in ("old", "new")) and type(meta["offsets"]) is list and type(meta["ties"]) is list)
             sources = {span_ref(Source(side, *s)): text for side, _, *s, text in db.execute("SELECT * FROM review.main.sources").fetchall()}
             sql = "SELECT d.*, e.payload_json, c.signature FROM review.main.fact_delta d FULL JOIN review.main.evidence e USING (fact_id) LEFT JOIN review.main.cohort c USING (cohort_id) WHERE coalesce(d.fact_id, e.fact_id)=?::HUGEINT"
-            for fid, cid, gross, _, states, deltas, payload, signature in db.execute(sql, [raw_fact]).fetchall():
+            for fid, cid, gross, structural, states, deltas, payload, signature in db.execute(sql, [raw_fact]).fetchall():
                 shape, categories = json.loads(signature)
                 states, deltas, payload = map(json.loads, (states, deltas, payload))
-                if not all(t and t.strip() for t in sources.values()) or len(dict(deltas)) != len(deltas) or not any(c[0] in PRIMARY for c in categories):
-                    raise ValueError
+                require(all(type(d) is int for _, d in deltas) and structural is (gross == "0"))
+                require(gross == str(movement_gross(dict(deltas))))
+                require(all(t and t.strip() for t in sources.values()) and len(dict(deltas)) == len(deltas) and any(c[0] in PRIMARY for c in categories))
                 lines = [f"Fact {fid}: cohort={cid} gross={format_amount(int(gross), scale, unit)} shape={shape}", *(f"Group {fmt_group(g)} {format_amount(d, scale, unit, signed=True)}" for g, d in deltas)]
-                observed: set[tuple[str, str]] = set()
+                def fetch(pid: int) -> Any:
+                    return json.loads(db.execute("SELECT events_json FROM review.main.partitions WHERE partition_id=?", [pid]).fetchall()[0][0])
                 for i, side in enumerate(("old", "new"), 1):
                     events = payload[side]
-                    parsed = checked_states(events, states, i, dict(deltas))
+                    require(events[1][2]["form"].startswith(contract["family"] + "_"))
+                    parsed, extra = checked_states(events, states, i, dict(deltas), side, fetch)
                     reassemble({(fid, g): s for g, s in parsed.items()}, meta["contract"]["family"], events[1][2]["form"] == "count_star")
                     lines.extend([f"Side {side}:", *(f"  {fmt_group(g)} present={p} mult={m} nonnull={n} value={'NULL' if a is None else format_amount(a, scale, unit)}" for g, (p, m, n, a) in parsed.items())])
-                    extra = checked_partitions(events, side, lambda pid: json.loads(db.execute("SELECT events_json FROM review.main.partitions WHERE partition_id=?", [pid]).fetchall()[0][0]))
-                    observed.update((k, r) for k, r, f in extra if k == "Filtered" or (k == "Competitor" and f["rank"] > 1))
                     lines.extend(f"  {k}: {r} {sources[r]!r} " + " ".join(f"{fk}={tuple(v) if fk == 'physical_identity' else v!r}" for fk, v in f.items()) for k, r, f in (*events, *extra))
-                check_fates(categories, observed)
                 return "\n".join(lines)
     except (duckdb.Error, ArithmeticError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError) as error:
         raise ValueError("INVALID_ARTIFACT") from error
