@@ -20,8 +20,7 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
     case.execute("""
         create or replace table orders(id int, bill_id int, ship_id int, customer int, amount decimal(12,2));
         insert into orders values (10, 88, 91, 1, 120.00), (20, 88, 91, 1, 80.00);
-        create or replace table addresses(aid int, customer int, role varchar, label varchar);
-        insert into addresses values (88, 1, 'billing', 'East'), (91, 1, 'shipping', 'West');
+        create or replace table addresses as select * from (values (88,1,'billing','East'), (91,1,'shipping','West')) t(aid,customer,role,label);
     """)
     tpl = ("select {0}.label as region, sum(o.amount) as revenue from orders o "
            "left join addresses bill on o.{1}_id=bill.aid left join addresses ship on o.{2}_id=ship.aid group by {0}.label")
@@ -33,8 +32,7 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
     assert "ORIGIN_CHANGE(group," in run.stdout and "WITNESS_DIFF" not in run.stdout
     shown = case.show(10)
     assert shown.returncode == 0 and not shown.stderr
-    assert all(text in shown.stdout for text in ("Side old:", "Side new:", "'bill.label'", "'ship.label'"))
-    assert "('addresses', 0)" in shown.stdout and "('addresses', 1)" in shown.stdout
+    assert all(text in shown.stdout for text in ("Side old:", "Side new:", "'bill.label'", "'ship.label'", "('addresses', 0)", "('addresses', 1)"))
 
     case.execute("update orders set ship_id=NULL where id=20")  # Swap a surviving witness with a LEFT miss too.
     cte = ("with b as (select * from addresses where {}), s as (select * from addresses where {}) "
@@ -56,12 +54,8 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
 
 
 def test_v12_one_to_many_without_invented_transfer(case):
-    case.execute("""
-        create or replace table orders(id int, customer int, region varchar, amount decimal(12,2));
-        insert into orders values (10, 1, 'East', 10.00);
-        create or replace table splits(customer int, label varchar);
-        insert into splits values (1, 'North'), (1, 'South');
-    """)
+    case.execute("""delete from orders where id=20; update orders set region='East', amount=10.00;
+        create table splits as select * from (values (1,'North'), (1,'South')) t(customer,label)""")
     new = "select s.label as region, sum(o.amount) as revenue from orders o join splits s on o.customer = s.customer group by s.label"
     case.queries(SIMPLE, new)
     run = case.cli("--unit", "$")
@@ -91,8 +85,7 @@ def test_v17_thousand_facts_single_cohort(case):
     assert len(tables["cohort"]) == 1 and tables["cohort"][0][2] == 1050
     assert len(tables["fact_delta"]) == len(tables["evidence"]) == 1050
     sig = tables["cohort"][0][4]
-    for forbidden in ("1000", "2049", "1.25", "East", "West", "2025-01-01"):
-        assert forbidden not in sig
+    assert all(token not in sig for token in ("1000", "2049", "1.25", "East", "West", "2025-01-01"))
     assert "WITNESS_DIFF" in sig and "ORIGIN_CHANGE" not in sig
 
     # All facts now share one large partition, including a harmless tie and a filtered row.
@@ -116,8 +109,7 @@ def test_offsets_sorting_and_exit_codes(case):
     case.execute("""
         create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), status varchar);
         insert into orders values (1, 1, 'North', 25.00, NULL), (2, 2, 'North', 25.00, 'ok'), (3, 3, 'South', 10.00, 'ok');
-        create or replace table aux(customer int);
-        insert into aux values (1), (2), (2), (3);
+        create or replace table aux as select * from (values (1), (2), (2), (3)) t(customer);
     """)
     new = "select o.region, sum(o.amount) as revenue from orders o join aux a on o.customer=a.customer where o.status = 'ok' group by o.region"
     case.queries(SIMPLE, new)
@@ -162,6 +154,23 @@ def test_uncovered_zero_gross_and_invariants():
         core.reconcile_evidence(s._replace(identical=True), weak)
 
 
+@pytest.mark.parametrize("old", [SIMPLE, "select a.label as region, sum(o.amount) as revenue from orders o join addresses a on o.customer=a.customer group by a.label"])
+def test_incomplete_zero_disappearance(case, old):
+    case.execute("delete from orders where id=10; update orders set amount=0, customer=1")
+    summary, ev = reconstruct(case, old, SIMPLE.replace("group by", "where id=10 group by"))
+    rec = core.reconcile(summary, ev)
+    assert summary.fact_gross == {20: 0}
+    ev.old.terminal.pop()  # Lose the only group or one of two zero-value groups.
+    with pytest.raises(core.ReconcileError) as err:
+        core.reconcile(summary, ev)
+    assert err.value.exit_code == 4
+    fact = rec.facts[20]
+    for bad in (fact._replace(group_deltas={}), fact._replace(payload=dict(fact.payload, old=fact.payload["old"][:3]))):
+        with pytest.raises(core.ReconcileError) as err:
+            core.write_artifact(case.out, ev.old.query, ev.new.query, summary, rec._replace(facts={20: bad}), [], {}, case.args())
+        assert err.value.exit_code == 4 and not case.out.exists()
+
+
 def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     case.execute("""
         create or replace table orders(id hugeint, customer int, region varchar, amount decimal(12,2), status varchar);
@@ -173,8 +182,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     """)
     old = ("with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by created desc)=1) "
            "select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer group by a.label")
-    new = ("with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by updated desc)=1) "
-           "select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer where o.status = 'ok' group by a.label")
+    new = old.replace("created", "updated").replace("group by", "where o.status = 'ok' group by")
     case.queries(old, new)
     r1 = case.cli("--unit", "$", "--threads", "1", out="r1.duckdb", raw=True)
     r4 = case.cli("--unit", "$", "--threads", "4", out="r4.duckdb", raw=True)
@@ -194,8 +202,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     # COUNT(*) row membership and HUGEINT fact ID inspection.
     case.queries("select region, count(*) as revenue from orders group by region",
                  "select region, count(status) as revenue from orders where id <= 10482 group by region")
-    rc = case.cli(out="cnt.duckdb")
-    assert rc.returncode == 1
+    assert case.cli(out="cnt.duckdb").returncode == 1
     sh = case.show(2**127 - 1, review="cnt.duckdb")
     assert sh.returncode == 0 and "count_star" in sh.stdout and "membership=" in sh.stdout and "dropped=True" in sh.stdout
 
@@ -206,13 +213,10 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     assert case.show(10482, review="r1.duckdb").returncode == 0 and review.read_bytes() == after_tamper
 
     # Atomic no-overwrite: existing destination untouched both via CLI and direct core.write_artifact race.
+    summ, ev = reconstruct(case, old, new)
     sentinel = b"do not overwrite"
     case.out.write_bytes(sentinel)
-    case.queries(old, new)
     assert case.cli(out="review.duckdb").returncode == 2 and case.out.read_bytes() == sentinel
-    case.out.unlink()
-    summ, ev = reconstruct(case, old, new)
-    case.out.write_bytes(sentinel)
     rec = core.reconcile(summ, ev)
     for result, error in ((rec, "OUTPUT_EXISTS"), (rec._replace(facts={}), "UNRECONCILED"),
                           (rec._replace(cohorts=()), "UNRECONCILED")):
@@ -238,10 +242,7 @@ def test_malformed_artifacts_rejected(case):
     assert case.show(20, review="corrupt.duckdb").returncode == 2
 
     mutations = [
-        "DROP TABLE evidence",
-        "CREATE TABLE extra(x INT)",
-        "CREATE VIEW sneaky AS SELECT 1 AS x",
-        "CREATE MACRO evil(x) AS x + 1",
+        "DROP TABLE evidence", "CREATE TABLE extra(x INT)", "CREATE VIEW sneaky AS SELECT 1 AS x", "CREATE MACRO evil(x) AS x + 1",
         "DROP TABLE meta; CREATE VIEW meta AS SELECT 'format' AS key, '\"tieout.review\"' AS value",
         "DROP TABLE evidence; CREATE TABLE evidence(fact_id BIGINT, categories_json VARCHAR, payload_json VARCHAR)",
         "UPDATE meta SET value = '1' WHERE key = 'schema_version'",
@@ -249,12 +250,12 @@ def test_malformed_artifacts_rejected(case):
         "UPDATE meta SET value = '{\"check_a\":\"passed\",\"check_b\":\"failed\",\"check_c\":\"passed\",\"reconciled\":false}' WHERE key = 'checks'",
         "UPDATE meta SET value = '{bad json' WHERE key = 'summary'",
         "UPDATE evidence SET payload_json = '{bad json' WHERE fact_id = 20",
-        "DELETE FROM evidence WHERE fact_id = 20",
-        "DELETE FROM cohort",
-        "DELETE FROM sources",
+        "DELETE FROM evidence WHERE fact_id = 20", "DELETE FROM cohort", "DELETE FROM sources",
+        "UPDATE sources SET text=NULL", "UPDATE sources SET text=' ' WHERE side='new'",
+        *(f"UPDATE fact_delta SET states_json='[[null,[{state}],[false,0,0,null]]]'"
+          for state in ("true,-7,0,null", "true,1,2,1", "true,1,0,false", "1,1,0,null", "true,true,0,null", "true,1,0.0,null")),
         "UPDATE meta SET value = '[]' WHERE key = 'versions'",
-        "UPDATE fact_delta SET states_json = '[]'",
-        "DELETE FROM meta WHERE key = 'contract'",
+        "UPDATE fact_delta SET states_json = '[]'", "DELETE FROM meta WHERE key = 'contract'",
     ]
     for i, sql in enumerate(mutations):
         p = case.root / f"bad_{i}.duckdb"
