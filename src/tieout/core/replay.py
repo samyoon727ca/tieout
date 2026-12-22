@@ -316,12 +316,14 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
     for r in inputs:
         require(q.scans.get(r.stage) == (q.fact, q.base) and r.bindings.keys() == {q.base})
         base = r.bindings[q.base]
-        require(isinstance(base, Base) and base.values[q.fact_key] == r.fact and type(r.fact) is int and r.parent is None)
+        require(isinstance(base, Base) and base.identity[0] == q.fact and base.values[q.fact_key] == r.fact
+                and type(r.fact) is int and r.parent is None)
     for stage in stages:
         if isinstance(op := stage.operation, Dimension):
             d = op.lookup
             require(d.join == stage.source and q.joins.get(d.join) == (d.kind, d.fact_key, d.key))
             require(d.qualify == q.qualifies.get(q.names[d.key.alias]))
+            require(all(b.identity[0] == d.relation for b in op.candidates))
             require(op == dimension(q, d, trace.roots, op.candidates, None))
             require(len({b.identity for b in op.candidates}) == len(op.candidates))
         else:
