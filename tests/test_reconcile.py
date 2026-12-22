@@ -31,8 +31,7 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
     case.execute("""create or replace table orders(id int, bill_id int, ship_id int, customer int, amount decimal(12,2));
         insert into orders values (10, 88, 91, 1, 120.00), (20, 88, 91, 1, 80.00);
         create or replace table addresses as select * from (values (88,1,'billing','East'), (91,1,'shipping','West')) t(aid,customer,role,label)""")
-    tpl = ("select {0}.label as region, sum(o.amount) as revenue from orders o "
-           "left join addresses bill on o.{1}_id=bill.aid left join addresses ship on o.{2}_id=ship.aid group by {0}.label")
+    tpl = "select {0}.label as region, sum(o.amount) as revenue from orders o left join addresses bill on o.{1}_id=bill.aid left join addresses ship on o.{2}_id=ship.aid group by {0}.label"
     case.queries(tpl.format("bill", "bill", "ship"), tpl.format("ship", "bill", "ship"))
     report = changed(case, case.out)
     assert case.out.exists() and "Net $0.00\nGross $200.00\nChanged facts 2\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in report
@@ -41,14 +40,10 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
     shown = case.show(10)
     assert shown.returncode == 0 and not shown.stderr and all(text in shown.stdout for text in ("Side old:", "Side new:", "'bill.label'", "'ship.label'", "('addresses', 0)", "('addresses', 1)"))
     case.execute("update orders set ship_id=NULL where id=20")  # Swap a surviving witness with a LEFT miss too.
-    cte = ("with b as (select * from addresses where {}), s as (select * from addresses where {}) "
-           "select a.label as region, sum(o.amount) as revenue from orders o join {} a on o.customer=a.customer "
-           "join {} other on o.customer=other.customer group by a.label")
+    cte = "with b as (select * from addresses where {}), s as (select * from addresses where {}) select a.label as region, sum(o.amount) as revenue from orders o join {} a on o.customer=a.customer join {} other on o.customer=other.customer group by a.label"
     bill, ship = "role='billing'", "role='shipping'"
-    for old, new in [(tpl.format("bill", "bill", "ship"), tpl.format("bill", "ship", "bill")),
-                     (cte.format(bill, ship, "b", "s"), cte.format(bill, ship, "s", "b")),
-                     (cte.format(bill, ship, "b", "s"), cte.format(ship, bill, "b", "s")),
-                     (cte.format("aid<=88", "aid<=91", "b", "s"), cte.format("aid<=91", "aid<=88", "b", "s"))]:
+    for old, new in [(tpl.format("bill", "bill", "ship"), tpl.format("bill", "ship", "bill")), (cte.format(bill, ship, "b", "s"), cte.format(bill, ship, "s", "b")),
+                     (cte.format(bill, ship, "b", "s"), cte.format(ship, bill, "b", "s")), (cte.format("aid<=88", "aid<=91", "b", "s"), cte.format("aid<=91", "aid<=88", "b", "s"))]:
         case.queries(old, new)
         swap = changed(case)
         assert "Gross $200.00" in swap and "ORIGIN_CHANGE(group," in swap and "WITNESS_DIFF" not in swap
@@ -63,19 +58,15 @@ def test_zero_and_nonzero_gains_share_cohort(case):
     assert "gross $10.00 facts=2 shape=gain" in (report := changed(case)) and "STATE_CHANGE" not in report
 
 def test_v12_one_to_many_without_invented_transfer(case):
-    case.execute("""delete from orders where id=20; update orders set region='East', amount=10.00;
-        create table splits as select * from (values (1,'North'), (1,'South')) t(customer,label)""")
+    case.execute("delete from orders where id=20; update orders set region='East', amount=10.00; create table splits as select * from (values (1,'North'), (1,'South')) t(customer,label)")
     case.queries(SIMPLE, "select s.label as region, sum(o.amount) as revenue from orders o join splits s on o.customer = s.customer group by s.label")
     report = changed(case)
     assert "->" not in report and "shape=one_to_many vector 'East' -$10.00, 'North' +$10.00, 'South' +$10.00" in report
 
 def test_v17_thousand_facts_single_cohort(case):
     case.execute("""create or replace table orders as select i + 1000 as id, i + 1 as customer, cast((i + 1) * 1.25 as decimal(12,2)) as amount from range(1050) t(i);
-        create or replace table addresses as select id - 999 as customer, id * 10 + n as aid, if(n = 1, 'East', 'West') as label,
-               timestamp '2025-01-01 00:00:00' + interval (id * 2 + (2 - n)) minute as created_at,
-               timestamp '2025-01-01 00:00:00' + interval (id * 2 + n) minute as updated_at from orders cross join range(1, 3) t(n)""")
-    tpl = ("with a as (select customer, label from addresses where aid > 0 qualify row_number() over (partition by customer order by {} desc)=1) "
-           "select a.label as region, sum(o.amount) as revenue from orders o join a on o.customer=a.customer group by a.label")
+        create or replace table addresses as select id - 999 as customer, id * 10 + n as aid, if(n = 1, 'East', 'West') as label, timestamp '2025-01-01 00:00:00' + interval (id * 2 + (2 - n)) minute as created_at, timestamp '2025-01-01 00:00:00' + interval (id * 2 + n) minute as updated_at from orders cross join range(1, 3) t(n)""")
+    tpl = "with a as (select customer, label from addresses where aid > 0 qualify row_number() over (partition by customer order by {} desc)=1) select a.label as region, sum(o.amount) as revenue from orders o join a on o.customer=a.customer group by a.label"
     case.queries(tpl.format("created_at"), tpl.format("updated_at"))
     report = changed(case, case.out)
     assert "Changed facts 1050\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in report
@@ -87,9 +78,7 @@ def test_v17_thousand_facts_single_cohort(case):
     assert "WITNESS_DIFF" in sig and "ORIGIN_CHANGE" not in sig
     # All facts now share one large partition, including a harmless tie and a filtered row.
     case.out.unlink()
-    case.execute("""update orders set customer=1;
-        create or replace table addresses as select 1 customer, i aid, if(i<128,'E','W') as label,
-        i<128 as created_at, i>=128 as updated_at from range(256) t(i)""")
+    case.execute("update orders set customer=1; create or replace table addresses as select 1 customer, i aid, if(i<128,'E','W') as label, i<128 as created_at, i>=128 as updated_at from range(256) t(i)")
     assert case.cli(out=case.out).returncode == 1
     tables = dump_artifact(case.out)
     assert len(tables["partitions"]) == 2 and len(tables["evidence"]) == 1050
@@ -101,9 +90,7 @@ def test_v17_thousand_facts_single_cohort(case):
     invalid(case, 1000, "DELETE FROM partitions")
 
 def test_offsets_sorting_and_exit_codes(case):
-    case.execute("""create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), status varchar);
-        insert into orders values (1, 1, 'North', 25.00, NULL), (2, 2, 'North', 25.00, 'ok'), (3, 3, 'South', 10.00, 'ok');
-        create or replace table aux as select * from (values (1), (2), (2), (3)) t(customer)""")
+    case.execute("create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), status varchar); insert into orders values (1, 1, 'North', 25.00, NULL), (2, 2, 'North', 25.00, 'ok'), (3, 3, 'South', 10.00, 'ok'); create or replace table aux as select * from (values (1), (2), (2), (3)) t(customer)")
     new = "select o.region, sum(o.amount) as revenue from orders o join aux a on o.customer=a.customer where o.status = 'ok' group by o.region"
     case.queries(SIMPLE, new)
     report = changed(case, case.out)
@@ -118,9 +105,7 @@ def test_offsets_sorting_and_exit_codes(case):
     case.execute("insert into orders values (4, 4, 'South', 5.00, NULL); insert into aux values (4);")
     assert "Offset:" not in changed(case)
     # Two half-price South copies change multiplicity but leave the North offset intact.
-    case.execute("""delete from orders where id>2; update orders set region='South', amount=50 where id=2;
-        alter table orders add alt decimal(12,2) default 25;
-        create or replace table aux as select * from (values (2,'South'), (2,'South'), (2,'North')) t(customer,region)""")
+    case.execute("delete from orders where id>2; update orders set region='South', amount=50 where id=2; alter table orders add alt decimal(12,2) default 25; create or replace table aux as select * from (values (2,'South'), (2,'South'), (2,'North')) t(customer,region)")
     case.queries(SIMPLE, new.replace("o.region", "a.region").replace("o.amount", "o.alt"))
     zero = changed(case)
     assert "Offset:" in zero and "vector 'North' +$25.00, 'South' $0.00" in zero
@@ -133,8 +118,7 @@ def test_offsets_sorting_and_exit_codes(case):
     assert (run := case.show(1)).returncode == 2 and run.stderr == "FACT_NOT_FOUND\n"
 
 def test_uncovered_zero_gross_and_invariants():
-    s = Phase1Summary(2, True, False, {"E": 0}, {"E": 0}, {(1, "E"): State(True, 1, 1, 0)}, {(1, "E"): State(True, 2, 2, 0)},
-                      frozenset({1}), frozenset({1}), {1: 0}, {"E": 0}, 0, 0)
+    s = Phase1Summary(2, True, False, {"E": 0}, {"E": 0}, {(1, "E"): State(True, 1, 1, 0)}, {(1, "E"): State(True, 2, 2, 0)}, frozenset({1}), frozenset({1}), {1: 0}, {"E": 0}, 0, 0)
     weak = {1: core.FactEvidence(0, "structural_change", (("STATE_CHANGE", "present_zero", "present_zero", "nonnull_inc"),), {"E": 0}, {"old": [], "new": []})}
     for facts in (weak, {}):
         with pytest.raises(core.ReconcileError, match=r"^Unexplained \$0\.00 \(1 facts\)$") as err:
@@ -179,8 +163,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
         insert into addresses values (88, 1, 'East', 3, 1, true), (91, 1, 'West', 1, 3, true), (90, 1, 'Mid', 2, 2, true), (99, 1, 'Bad', 9, 9, false), (60, 4, 'West', 2, 1, true),
             (61, 4, 'East', 1, 2, true), (62, 2, 'North', 1, 1, true), (63, 5, 'North', 1, 1, true), (77, 3, 'South', 1, 1, true), (78, 3, 'South', 1, 1, true);
         create table copies as select * from (values (5), (5)) t(customer)""")
-    old = ("with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by created desc)=1) "
-           "select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer group by a.label")
+    old = "with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by created desc)=1) select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer group by a.label"
     new = old.replace("created", "updated").replace("group by", "left join copies c on o.customer=c.customer where o.status = 'ok' group by")
     summ, ev = reconstruct(case, old, new)
     status, report, err, tables = compare_threads(case, "--unit", "$")
@@ -266,3 +249,18 @@ def test_malformed_artifacts_rejected(case):
     for sql in mutations:
         case.out.write_bytes(good)
         invalid(case, 20, sql)
+
+def test_null_join_key_ignores_shared_filtered_candidate(case):
+    case.execute("create or replace table orders(id int, f1 int, f2 int, f3 int, region varchar, amount decimal(12,2));"
+                 "insert into orders values (1, 99, NULL, 7, 'East', 50.00), (2, 10, 20, 8, 'East', 10.00);"
+                 "create or replace table dim(k1 int, k2 int, k3 int, label varchar, active boolean);"
+                 "insert into dim values (10, NULL, 7, 'West', false)")
+    old = "select o.region, sum(o.amount) as revenue from orders o left join dim d on o.f3 = d.k3 group by o.region"
+    for joins in ("left join c c1 on o.f1 = c1.k1 left join c c2 on o.f2 = c2.k2", "left join c c2 on o.f2 = c2.k2 left join c c1 on o.f1 = c1.k1"):
+        case.out.unlink(missing_ok=True)
+        case.queries(old, f"with c as (select * from dim where active = true) select c2.label as region, sum(o.amount) as revenue from orders o {joins} group by c2.label")
+        report = changed(case, case.out)
+        assert "Cohort 1: gross $50.00" in report and report.count("unmatched_key") == 2 and "filtered_in_dim" not in report
+        s1, s2 = case.show(1), case.show(2)
+        assert s1.returncode == 0 and "counter_witnesses=[] key=None occurrence='c2'" in s1.stdout and "Filtered:" not in s1.stdout and "filtered_in_dim" not in s1.stdout
+        assert s2.returncode == 0 and "key=10 occurrence='c1'" in s2.stdout and "Filtered:" in s2.stdout and "('dim', 0)" in s2.stdout

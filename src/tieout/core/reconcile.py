@@ -107,8 +107,8 @@ def observe(trace: Trace, partitions: list[Events]) -> dict[int, Observation]:
             joins[op.lookup.key.alias] = op
             filtered: dict[Any, list[Base]] = defaultdict(list)
             for b in op.candidates:
-                if any(b.filters.get(s, True) is not True for s in op.tests):
-                    filtered[b.values[op.lookup.key.name]].append(b)
+                if (k := b.values[op.lookup.key.name]) is not None and any(b.filters.get(s, True) is not True for s in op.tests):
+                    filtered[k].append(b)
             shared: dict[Any, tuple[int, Fates, str]] = {}
             for obs in facts.values():
                 key = obs.root.value(op.lookup.fact_key)
