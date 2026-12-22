@@ -39,7 +39,7 @@ def test_v05_short_circuit(case):
         for side in ("old", "new")
     ).encode()
     for threads in ("1", "4"):
-        run = case.cli("--threads", threads, raw=True)
+        run = case.cli("--threads", threads, out="review.duckdb", raw=True)
         assert run.returncode == 3 and run.stderr == b""
         assert not case.out.exists()
         assert run.stdout == expected

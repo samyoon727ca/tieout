@@ -39,6 +39,7 @@ class Base:
     values: dict[str, Any]
     filters: dict[Source, bool | None] = field(default_factory=dict)
     ranks: dict[Source, int] = field(default_factory=dict)
+    business: dict[str, Any] = field(default_factory=dict)
 
 
 def temporal(expr: str) -> str:
@@ -68,6 +69,10 @@ def retrieve(q: Query, lookups: list[Lookup], changed: frozenset[int], budget: B
                 cols[col] = f'"{col}"'
             elif re.fullmatch(r"DATE|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", dtype):
                 cols[col] = temporal(f'"{col}"')
+        business = [k for k, in q.snap.db.execute("SELECT unnest(constraint_column_names) FROM duckdb_constraints() "
+                    "WHERE database_name='snap' AND schema_name='main' AND constraint_type='PRIMARY KEY' AND lower(table_name)=?", [name]).fetchall()]
+        for key in business:
+            cols.setdefault(key.lower(), '"' + key.replace('"', '""') + ('"' if table.columns[key.lower()] in INTEGER else '"::VARCHAR'))
         source = restricted if name == q.fact else f'FROM {table.sql} WHERE {" OR ".join(sorted(tests))}'
         prefix = "" if name == q.fact else f"WITH changed AS (SELECT * {restricted})"
         sql = (f'{prefix} SELECT {table.identity}, {", ".join(cols.values())} {source} '
@@ -78,6 +83,7 @@ def retrieve(q: Query, lookups: list[Lookup], changed: frozenset[int], budget: B
             for physical, *values in batch:
                 identity: Identity = (name, table.filename, physical) if table.filename else (name, physical)
                 rows.append(Base(identity, dict(zip(cols, values, strict=True))))
+                rows[-1].business = {k: rows[-1].values[k.lower()] for k in business}
     return result
 
 
