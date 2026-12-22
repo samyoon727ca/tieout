@@ -235,15 +235,29 @@ def assert_only_c_fails(trace, states, summary):
     assert error.value.exit_code == 4
 
 
-@pytest.mark.parametrize("corruption", ["extra_binding", "duplicate_fact_witness"])
+@pytest.mark.parametrize("corruption", ["extra_binding", "duplicate_fact_witness", "wrong_relation"])
 def test_check_c_rejects_invalid_root_without_joins(case, corruption):
     case.execute("update orders set customer=1")
     s, e = reconstruct(case, SIMPLE, JOIN.format(""))
     if corruption == "extra_binding":
         e.old.roots[0].bindings["a"] = e.bases["addresses"][0]
-    else:
+    elif corruption == "duplicate_fact_witness":
         e.bases["orders"][1].identity = e.bases["orders"][0].identity
+    else:
+        e.bases["orders"][0].identity = ("addresses", 0)
     assert_only_c_fails(e.old, s.old_contributions, s)
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_check_c_rejects_candidate_from_wrong_relation(case, matched):
+    old = SIMPLE.replace("group by", "where id < 0 group by")
+    new = "with d as (select * from addresses where priority <> 2) " + JOIN.format("").replace("addresses a", "d a")
+    s, e = reconstruct(case, old, new)
+    kept, rejected = e.bases["addresses"]
+    candidate = kept if matched else rejected
+    assert e.new.stages[0].matched(e.new.roots[0], candidate) is matched
+    candidate.identity = ("orders", candidate.identity[-1])
+    assert_only_c_fails(e.new, s.new_contributions, s)
 
 
 @pytest.mark.parametrize("same_key", [True, False])
