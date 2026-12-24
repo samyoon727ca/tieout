@@ -84,7 +84,7 @@ def observe(trace: Trace, partitions: list[Events]) -> dict[int, Events]:
     for r in inputs:
         facts[r.fact] = [("Group source", span_ref(q.group_span), {"columns": role_cols(q, [q.group]), "form": "column"}),
                          ("Measure source", span_ref(q.measure_span), {"columns": role_cols(q, q.measure), "form": query_form(q)}),
-                         ("Fact", span_ref(r.stage), {"occurrence": q.base, "relation": q.fact, "physical_identity": r.id[2][0], "dropped": r.fact in dropped})]
+                         ("Fact", span_ref(r.stage), {"fact_id": r.fact, "occurrence": q.base, "relation": q.fact, "physical_identity": r.id[2][0], "dropped": r.fact in dropped})]
     for stage in stages:
         op, src = stage.operation, stage.source
         if isinstance(op, Dimension):
@@ -175,7 +175,7 @@ def checked_states(events: Events, side: str, scale: int, fetch: Callable[[int],
     refs, classes = set(sources), dict[str, tuple[Identity, ...]]()
     form, root, arity = measure[2]["form"], fact[2], {"sum_col": 1, "sum_product": 2, "count_star": 0, "count_col": 1}[measure[2]["form"]]
     require([group[0], measure[0], fact[0]] == ["Group source", "Measure source", "Fact"] and group[2]["form"] == "column" and group[1].startswith(f"column {side}:") and measure[1].startswith(f"expression {side}:") and fact[1].startswith(f"scan {side}:") and (not sources or ([group[1], measure[1]] == outputs and all(r in refs for _, r, _ in events))))
-    require(len(group[2]["columns"]) == 1 and len(measure[2]["columns"]) == arity and all(type(e[2]["columns"]) is list for e in (group, measure)) and type(root["occurrence"]) is str and bool(root["occurrence"]) and valid_id(root["physical_identity"]) and root["physical_identity"][0] == root["relation"] and type(root["dropped"]) is bool)
+    require(len(group[2]["columns"]) == 1 and len(measure[2]["columns"]) == arity and all(type(e[2]["columns"]) is list for e in (group, measure)) and type(root["fact_id"]) is int and type(root["occurrence"]) is str and bool(root["occurrence"]) and valid_id(root["physical_identity"]) and root["physical_identity"][0] == root["relation"] and type(root["dropped"]) is bool)
     require(q is None or (group[1] == span_ref(q.group_span) and group[2]["columns"] == role_cols(q, [q.group]) and form == query_form(q) and measure[2]["columns"] == role_cols(q, q.measure) and fact[1] == span_ref(next(s for s, (n, _) in q.scans.items() if n == q.fact)) and root["occurrence"] == q.base))
     jkinds = {span_ref(s): k for s, (k, _, _) in q.joins.items()} if q else None
     aliases, dropped, alive, matches, totals, phase, stream = [root["occurrence"]], root["dropped"], {_j([root["physical_identity"]]): [root["physical_identity"]]}, dict[str, int](), obs.totals, 0, iter(events[3:])
@@ -229,10 +229,10 @@ def checked_states(events: Events, side: str, scale: int, fetch: Callable[[int],
                     require(tuple(next(stream, ())) == ("Origin " + role, source[1], {"occurrence": a, "relation": rel, "column": col, "witness": row[a], "value": val}))
     require(not alive and dropped is (not totals) and (not sources or list(matches) == [r for r in sources if r.startswith("join ")]))
     return obs
-def explain(payload: dict[str, Any], scale: int, fetch: Callable[[int], Any], cache: dict[tuple[str, int], Partition],
+def explain(fact_id: int, payload: dict[str, Any], scale: int, fetch: Callable[[int], Any], cache: dict[tuple[str, int], Partition],
             relation: str, bindings: dict[str, tuple[list[str], list[str], Query | None]]) -> FactEvidence:
     left, right = (checked_states(payload[s], s, scale, fetch, cache, *bindings[s]) for s in ("old", "new"))
-    require((root := payload["old"][2][2]["physical_identity"]) == payload["new"][2][2]["physical_identity"] and root[0] == relation)
+    require((root := payload["old"][2][2]["physical_identity"]) == payload["new"][2][2]["physical_identity"] and root[0] == relation and payload["old"][2][2]["fact_id"] == payload["new"][2][2]["fact_id"] == fact_id)
     cats = compare(left, right)
     rows = [(g, left.totals.get(g, ABSENT), right.totals.get(g, ABSENT)) for g in sorted(left.totals.keys() | right.totals.keys(), key=group_key)]
     for _, old, new in rows:
@@ -247,7 +247,7 @@ def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], p
     bindings.update({q.side: (list(map(span_ref, q.sources)), [span_ref(q.group_span), span_ref(q.measure_span)], q) for q in queries or ()})
     try:
         require(len({tuple(p["old"][2][2]["physical_identity"]) for p in payloads.values()}) == len(payloads))
-        facts = {f: explain(p, summary.scale, partitions.__getitem__, cache, queries[0].fact if queries else p["old"][2][2]["relation"], bindings) for f, p in payloads.items()}
+        facts = {f: explain(f, p, summary.scale, partitions.__getitem__, cache, queries[0].fact if queries else p["old"][2][2]["relation"], bindings) for f, p in payloads.items()}
         require(all(e.group_deltas and e.gross == summary.fact_gross[f] and _j(payloads[f].get("states", e.payload["states"])) == _j(e.payload["states"]) for f, e in facts.items()))
         for i, ledger in enumerate((summary.old_contributions, summary.new_contributions), 1):
             require({(f, r[0]): r[i] for f, e in facts.items() for r in e.payload["states"] if r[i].present} == {k: s for k, s in ledger.items() if k[0] in facts and s.present})
@@ -321,8 +321,8 @@ def show_fact(review_path: str, raw_fact: str) -> str:
     if not re.fullmatch(r"-?[0-9]{1,39}", raw_fact) or not -(2**127) <= int(raw_fact) < 2**127:
         raise ValueError("CONTRACT")
     path = str(local(review_path)).replace("'", "''")
-    try:
-        with connect() as db:
+    with connect() as db:
+        try:
             db.execute(f"{SCHEMA}; ATTACH '{path}' AS review (READ_ONLY, TYPE DUCKDB); SET enable_external_access=false")
             definitions = dict(db.execute("SELECT database_name, list(sql ORDER BY table_name) FROM duckdb_tables() GROUP BY 1").fetchall())
             require(definitions["memory"] == definitions["review"] and not any(db.execute(f"SELECT 1 FROM {c} WHERE database_name='review'").fetchall() for c in ("duckdb_views()", "duckdb_functions()")))
@@ -346,9 +346,9 @@ def show_fact(review_path: str, raw_fact: str) -> str:
             sql = "SELECT d.*, e.payload_json, c.gross, c.fact_count, c.movement_shape, c.signature, c.vector_json FROM review.main.fact_delta d FULL JOIN review.main.evidence e USING (fact_id) LEFT JOIN review.main.cohort c USING (cohort_id) WHERE coalesce(d.fact_id, e.fact_id)=?::HUGEINT"
             for fid, cid, gross, structural, states, deltas, payload, cgross, cfacts, cshape, signature, cvector in db.execute(sql, [raw_fact]).fetchall():
                 payload, vec = json.loads(payload), json.loads(cvector)
-                require(cid >= 1 and payload.keys() == by_side.keys() and all(e[1][2]["form"].startswith(contract["family"] + "_") for e in payload.values()))
+                require(type(fid) is int and fid == (target := int(raw_fact)) and cid >= 1 and payload.keys() == by_side.keys() and all(e[1][2]["form"].startswith(contract["family"] + "_") for e in payload.values()))
                 parts = {pid: json.loads(raw) for pid, raw in db.execute("SELECT * FROM review.main.partitions WHERE partition_id IN (SELECT unnest(?::INT[]))", [[f["partition_id"] for events in payload.values() for k, _, f in events if k == "Lookup"]]).fetchall()}
-                ev = explain(payload, scale, parts.__getitem__, {}, contract["fact"].lower().split(".")[0], bindings)
+                ev = explain(target, payload, scale, parts.__getitem__, {}, contract["fact"].lower().split(".")[0], bindings)
                 require(bool(ev.group_deltas) and states == _j(ev.payload["states"]) and deltas == _j(list(ev.group_deltas.items())) and signature == _j(ev[1:3]) and cshape == ev.movement_shape and any(c[0] in PRIMARY for c in ev.categories))
                 require(type(cgross) is str and bool(re.fullmatch(r"0|[1-9][0-9]*", cgross)) and type(cfacts) is int and 1 <= cfacts <= summary["changed_facts"] and (cgross == "0") == (cshape == "structural") and valid_pairs(vec) and bool(vec) and movement_gross(dict(vec)) <= int(cgross) and structural is (gross == "0") and gross == str(ev.gross) and int(gross) <= int(cgross) <= summary["gross"] and (cfacts > 1 or (cgross == gross and dict(vec) == ev.group_deltas)))
                 lines = [f"Fact {fid}: cohort={cid} gross={format_amount(int(gross), scale, unit)} shape={cshape}", *(f"Group {fmt_group(g)} {format_amount(d, scale, unit, signed=True)}" for g, d in ev.group_deltas.items())]
@@ -356,6 +356,6 @@ def show_fact(review_path: str, raw_fact: str) -> str:
                     extra = [event for k, _, f in payload[side] if k == "Lookup" for event in parts[f["partition_id"]]]
                     lines.extend([f"Side {side}:", *(f"  {fmt_group(g)} present={p} mult={m} nonnull={n} value={'NULL' if a is None else format_amount(a, scale, unit)}" for g, (p, m, n, a) in ((r[0], r[i]) for r in ev.payload["states"])), *(f"  {k}: {r} {sources[r]!r} " + " ".join(f"{fk}={tuple(v) if fk == 'physical_identity' else v!r}" for fk, v in f.items()) for k, r, f in (*payload[side], *extra))])
                 return "\n".join(lines)
-    except (duckdb.Error, ArithmeticError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError) as error:
-        raise ValueError("INVALID_ARTIFACT") from error
+        except (duckdb.Error, ArithmeticError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError) as error:
+            raise ValueError("INVALID_ARTIFACT") from error
     raise ValueError("FACT_NOT_FOUND")
