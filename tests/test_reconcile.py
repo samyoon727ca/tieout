@@ -1,11 +1,13 @@
 """Installed-CLI and core tests for cohorts, offsets, reconciliation, artifacts, and show."""
 import json
-from unittest.mock import MagicMock
+import sys
+from unittest.mock import MagicMock, patch
 
 import pytest
 from conftest import SIMPLE
 from test_replay import reconstruct
 
+from tieout import cli
 from tieout.core import reconcile as core
 from tieout.core.phase1 import Phase1Summary, State
 from tieout.core.snapshot import connect
@@ -120,8 +122,7 @@ def test_uncovered_zero_gross_and_invariants():
     with pytest.raises(core.ReconcileError, match="^RECONCILE_INVARIANT$"):
         core.reconcile_evidence(s._replace(identical=True), weak)
 
-@pytest.mark.parametrize("old", [SIMPLE, "with a as (select * from addresses where priority=1) select o.region, sum(o.quantity*a.price) as revenue from orders o join a on o.customer=a.customer group by o.region",
-                                 "select a.label as region, sum(o.amount) as revenue from orders o join addresses a on o.customer=a.customer group by a.label"])
+@pytest.mark.parametrize("old", [SIMPLE, "with a as (select * from addresses where priority=1) select o.region, sum(o.quantity*a.price) as revenue from orders o join a on o.customer=a.customer group by o.region", "select a.label as region, sum(o.amount) as revenue from orders o join addresses a on o.customer=a.customer group by a.label"])
 def test_incomplete_zero_disappearance(case, old):
     case.execute("delete from orders where id=10; update orders set amount=0, quantity=0, customer=1")
     summary, ev = reconstruct(case, old, SIMPLE.replace("group by", "where id=10 group by"))
@@ -154,8 +155,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     assert (s2 := case.show(20)).returncode == 0 and "Casualty:" in s2.stdout and "truth='NULL'" in s2.stdout and "base_null:orders.status" in s2.stdout and "dropped=True" in s2.stdout
     def lose_opposing_winner(p):
         return [e for e in p if "join old:" not in p[0][1] or e[2].get("rank") != 3]
-    for edit in (lose_opposing_winner, lambda p: [p[0]], lambda p: [e for e in p if e[0] != "Competitor"], lambda p: [e for e in p if e[0] != "Competitor" or e[2]["rank"] > 1],
-                 lambda p: [e for e in p if e[0] != "Competitor" or e[2]["rank"] == 1], lambda p: [[p[0][0], p[0][1], dict(p[0][2], winner_class=[])]], lambda p: [p[0], *(["Competitor", p[0][1], e[2]] if e[0] == "Competitor" else e for e in p[1:])]):
+    for edit in (lose_opposing_winner, lambda p: [p[0]], lambda p: [e for e in p if e[0] != "Competitor"], lambda p: [e for e in p if e[0] != "Competitor" or e[2]["rank"] > 1], lambda p: [e for e in p if e[0] != "Competitor" or e[2]["rank"] == 1], lambda p: [[p[0][0], p[0][1], dict(p[0][2], winner_class=[])]], lambda p: [p[0], *(["Competitor", p[0][1], e[2]] if e[0] == "Competitor" else e for e in p[1:])]):
         case.out.write_bytes(before)
         invalid(case, 10482, "UPDATE partitions SET events_json=? WHERE partition_id=?", [(json.dumps(edit(p)), pid) for pid, raw in tables["partitions"] if (p := json.loads(raw))[0][2]["winner_class"]])
     case.out.write_bytes(before)
@@ -181,16 +181,18 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
         core.write_artifact(missing, ev.old.query, ev.new.query, summ, core.reconcile(summ, ev), [], {}, case.args())
     assert err.value.exit_code == 4 and not missing.exists()
 
-def test_unsupported_link_and_show_fence(case, monkeypatch):
+def test_unsupported_link(case, monkeypatch):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
     assert case.cli(out="good.duckdb").returncode == 1 and case.show(20, review="good.duckdb").returncode == 0
     (case.root / "sitecustomize.py").write_text("import errno, os\ndef fail(*args): raise OSError(errno.ENOTSUP, 'unsupported')\nos.link = fail\n")
     monkeypatch.setenv("PYTHONPATH", str(case.root))
     assert case.reject(2) == "OUTPUT_PUBLISH\n" and not list(case.root.glob(".tieout-*"))
-    (fence := case.root / "fence").mkdir()
-    (fence / "sitecustomize.py").write_text("import duckdb\nclass F:\n    execute=lambda s,*a: s\n    fetchall=lambda s: [('autoinstall_known_extensions','true')]\n    close=lambda s: None\nduckdb.connect=lambda *a,**k: F()\n")
-    monkeypatch.setenv("PYTHONPATH", str(fence))
-    assert (run := case.show(20, review="good.duckdb")).returncode == 6 and not run.stdout and run.stderr == "EXTENSIONS\n"
+@patch("duckdb.connect")
+def test_show_fence_propagates_exit_6(factory, tmp_path, monkeypatch, capsys):
+    factory.return_value.execute.return_value.fetchall.return_value = [("autoinstall_known_extensions", "true")]
+    (rev := tmp_path / "good.duckdb").write_bytes(b"")
+    monkeypatch.setattr(sys, "argv", ["tieout", "show", str(rev), "--fact", "20"])
+    assert cli.main() == 6 and capsys.readouterr() == ("", "EXTENSIONS\n") and factory.return_value.close.call_count == 1
 
 def test_malformed_artifacts_rejected(case):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
@@ -200,11 +202,9 @@ def test_malformed_artifacts_rejected(case):
     assert all((r := case.show(20, review=p)).returncode == 2 and r.stderr == "LOCAL_PATH\n" for p in ("missing.duckdb", "s3://bucket/a.duckdb", "*.duckdb"))
     (case.root / "corrupt.duckdb").write_bytes(b"not a duckdb file")
     assert case.show(20, review="corrupt.duckdb").returncode == 2
-    mutations = ["UPDATE meta SET value='true' WHERE key='summary'", "UPDATE meta SET value='\"abc\"' WHERE key='versions'", "UPDATE meta SET value=replace(value, 'orders.id', 'orders') WHERE key='contract'", "UPDATE fact_delta SET gross='-1'", "UPDATE fact_delta SET gross='00'", *(f"UPDATE evidence SET payload_json=replace(payload_json, 'Origin {role}', 'Other')" for role in ("group", "measure")),
-        "DROP TABLE evidence", "CREATE TABLE extra(x INT)", "CREATE VIEW sneaky AS SELECT 1 AS x", "CREATE MACRO evil(x) AS x + 1", "DROP TABLE meta; CREATE VIEW meta AS SELECT 'format' AS key, '\"tieout.review\"' AS value", "DROP TABLE evidence; CREATE TABLE evidence(fact_id BIGINT, categories_json VARCHAR, payload_json VARCHAR)", "UPDATE meta SET value = '1' WHERE key = 'schema_version'", "UPDATE meta SET value = '\"other\"' WHERE key = 'format'",
-        "UPDATE meta SET value = '{\"check_a\":\"passed\",\"check_b\":\"failed\",\"check_c\":\"passed\",\"reconciled\":false}' WHERE key = 'checks'", "UPDATE meta SET value = '{bad json' WHERE key = 'summary'", "UPDATE evidence SET payload_json = '{bad json' WHERE fact_id = 20", "DELETE FROM evidence WHERE fact_id = 20", "DELETE FROM cohort", "DELETE FROM sources", "UPDATE sources SET text=NULL", "UPDATE sources SET text=' ' WHERE side='new'",
-        *(f"UPDATE fact_delta SET states_json='[[null,[{state}],[false,0,0,null]]]'" for state in ("true,-7,0,null", "true,1,2,1", "true,1,0,false", "1,1,0,null", "true,true,0,null", "true,1,0.0,null")), "UPDATE meta SET value = '[]' WHERE key = 'versions'", "UPDATE fact_delta SET states_json = '[]'", "DELETE FROM meta WHERE key = 'contract'", "UPDATE cohort SET vector_json='{bad'", "UPDATE cohort SET vector_json='[]'", "UPDATE cohort SET vector_json='[[null,1.5]]'",
-        "UPDATE cohort SET vector_json='[[null,true]]'", "UPDATE cohort SET vector_json='[[null,999999]]'", "UPDATE cohort SET gross='-1'", "UPDATE cohort SET gross='00'", "UPDATE cohort SET gross='10'", "UPDATE cohort SET fact_count=0", "UPDATE cohort SET movement_shape='gain'", "UPDATE cohort SET signature=replace(signature,'structural','gain')"]
+    mutations = ["UPDATE meta SET value='true' WHERE key='summary'", "UPDATE meta SET value='\"abc\"' WHERE key='versions'", "UPDATE meta SET value=replace(value, 'orders.id', 'orders') WHERE key='contract'", "UPDATE fact_delta SET gross='-1'", "UPDATE fact_delta SET gross='00'", *(f"UPDATE evidence SET payload_json=replace(payload_json, 'Origin {role}', 'Other')" for role in ("group", "measure")), "UPDATE evidence SET payload_json=replace(payload_json, 'orders@orders:orders.region', 'orders.orders:orders@region')", "UPDATE evidence SET payload_json=replace(payload_json, 'orders@orders:orders.amount', 'orders.orders:orders@amount')",
+        "DROP TABLE evidence", "CREATE TABLE extra(x INT)", "CREATE VIEW sneaky AS SELECT 1 AS x", "CREATE MACRO evil(x) AS x + 1", "DROP TABLE meta; CREATE VIEW meta AS SELECT 'format' AS key, '\"tieout.review\"' AS value", "DROP TABLE evidence; CREATE TABLE evidence(fact_id BIGINT, categories_json VARCHAR, payload_json VARCHAR)", "UPDATE meta SET value = '1' WHERE key = 'schema_version'", "UPDATE meta SET value = '\"other\"' WHERE key = 'format'", "UPDATE meta SET value = '{\"check_a\":\"passed\",\"check_b\":\"failed\",\"check_c\":\"passed\",\"reconciled\":false}' WHERE key = 'checks'", "UPDATE meta SET value = '{bad json' WHERE key = 'summary'", "UPDATE evidence SET payload_json = '{bad json' WHERE fact_id = 20", "DELETE FROM evidence WHERE fact_id = 20", "DELETE FROM cohort", "DELETE FROM sources", "UPDATE sources SET text=NULL", "UPDATE sources SET text=' ' WHERE side='new'",
+        *(f"UPDATE fact_delta SET states_json='[[null,[{state}],[false,0,0,null]]]'" for state in ("true,-7,0,null", "true,1,2,1", "true,1,0,false", "1,1,0,null", "true,true,0,null", "true,1,0.0,null")), "UPDATE meta SET value = '[]' WHERE key = 'versions'", "UPDATE fact_delta SET states_json = '[]'", "DELETE FROM meta WHERE key = 'contract'", "UPDATE cohort SET vector_json='{bad'", "UPDATE cohort SET vector_json='[]'", "UPDATE cohort SET vector_json='[[null,1.5]]'", "UPDATE cohort SET vector_json='[[null,true]]'", "UPDATE cohort SET vector_json='[[null,999999]]'", "UPDATE cohort SET gross='-1'", "UPDATE cohort SET gross='00'", "UPDATE cohort SET gross='10'", "UPDATE cohort SET fact_count=0", "UPDATE cohort SET movement_shape='gain'", "UPDATE cohort SET signature=replace(signature,'structural','gain')"]
     for sql in mutations:
         case.out.write_bytes(good)
         invalid(case, 20, sql)
@@ -250,7 +250,7 @@ def test_corrupted_joins_units_and_side_sources(case):
     for bad_facts in (swapped, rec.facts | {1: rec.facts[20]}, rec.facts | {1: rec.facts[1]._replace(categories=(("CASUALTY",),))}):
         reject_publish(case, ev, s, rec._replace(facts=bad_facts), case.root / "bad.duckdb")
     invalid(case, 1, "UPDATE evidence SET payload_json=CASE fact_id WHEN 1 THEN (SELECT payload_json FROM evidence WHERE fact_id=20) ELSE (SELECT payload_json FROM evidence WHERE fact_id=1) END")
-    for side, bad_ev in (("new", rec.facts[20].payload["new"]), ("old", [(k, r, {kk: vv for kk, vv in f.items() if kk != "fact_id"} if k == "Fact" else f) for k, r, f in rec.facts[1].payload["old"]]), ("old", [(k, r, dict(f, fact_id=True) if k == "Fact" else f) for k, r, f in rec.facts[1].payload["old"]])):
+    for side, bad_ev in (("new", rec.facts[20].payload["new"]), ("old", [(k, r, {kk: vv for kk, vv in f.items() if kk != "fact_id"} if k == "Fact" else f) for k, r, f in rec.facts[1].payload["old"]]), ("old", [(k, r, dict(f, fact_id=True) if k == "Fact" else f) for k, r, f in rec.facts[1].payload["old"]]), ("old", [(k, r, dict(f, columns=["d.dim:dim@label"]) if k == "Group source" else f) for k, r, f in rec.facts[1].payload["old"]]), *(("new", [(k, r, dict(f, columns=[c]) if k == sk else f) for k, r, f in rec.facts[1].payload["new"]]) for sk, c in (("Group source", "x:garbage"), ("Measure source", "x:garbage"), ("Group source", "bogus@bogus:bogus.label"), ("Group source", "d@dim:orders.label")))):
         check_bad(s, ev, rec, raw, 1, side, bad_ev)
     case.out.write_bytes(raw)
     invalid(case, 20, """UPDATE cohort SET signature='["loss",[["CASUALTY"]]]'""")

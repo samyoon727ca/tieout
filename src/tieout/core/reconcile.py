@@ -151,7 +151,7 @@ def compare(old: Observation, new: Observation) -> set[Category]:
 Partition = tuple[str, str, str, list[Any], str, tuple[Identity, ...], dict[Identity, tuple[str, str]]]
 def check_partition(part: Any, side: str, refs: set[str] | None) -> Partition:
     (pkind, pref, hdr), *members = part
-    require(pkind == "Partition" and pref.startswith(f"join {side}:") and (refs is None or pref in refs) and type(occ := hdr["occurrence"]) is str and bool(occ))
+    require(pkind == "Partition" and pref.startswith(f"join {side}:") and (refs is None or pref in refs) and type(occ := hdr["occurrence"]) is str and bool(re.fullmatch(NAME, occ)) and type(hdr["relation"]) is str and bool(re.fullmatch(NAME, hdr["relation"])))
     winners, cands, observed, fates, qref = list[Any](), list[Any](), list[Any](), dict[Identity, tuple[str, str]](), ""
     for k, r, f in members:
         ident = f["physical_identity"]
@@ -175,10 +175,10 @@ def checked_states(events: Events, side: str, scale: int, fetch: Callable[[int],
     refs, classes = set(sources), dict[str, tuple[Identity, ...]]()
     form, root, arity = measure[2]["form"], fact[2], {"sum_col": 1, "sum_product": 2, "count_star": 0, "count_col": 1}[measure[2]["form"]]
     require([group[0], measure[0], fact[0]] == ["Group source", "Measure source", "Fact"] and group[2]["form"] == "column" and group[1].startswith(f"column {side}:") and measure[1].startswith(f"expression {side}:") and fact[1].startswith(f"scan {side}:") and (not sources or ([group[1], measure[1]] == outputs and all(r in refs for _, r, _ in events))))
-    require(len(group[2]["columns"]) == 1 and len(measure[2]["columns"]) == arity and all(type(e[2]["columns"]) is list for e in (group, measure)) and type(root["fact_id"]) is int and type(root["occurrence"]) is str and bool(root["occurrence"]) and valid_id(root["physical_identity"]) and root["physical_identity"][0] == root["relation"] and type(root["dropped"]) is bool)
+    require(len(group[2]["columns"]) == 1 and len(measure[2]["columns"]) == arity and all(type(e[2]["columns"]) is list and all(type(c) is str and bool(re.fullmatch(rf"{NAME}@{NAME}:{NAME}\.{NAME}", c)) for c in e[2]["columns"]) for e in (group, measure)) and type(root["fact_id"]) is int and type(root["occurrence"]) is str and bool(re.fullmatch(NAME, root["occurrence"])) and valid_id(root["physical_identity"]) and root["physical_identity"][0] == root["relation"] and type(root["dropped"]) is bool)
     require(q is None or (group[1] == span_ref(q.group_span) and group[2]["columns"] == role_cols(q, [q.group]) and form == query_form(q) and measure[2]["columns"] == role_cols(q, q.measure) and fact[1] == span_ref(next(s for s, (n, _) in q.scans.items() if n == q.fact)) and root["occurrence"] == q.base))
     jkinds = {span_ref(s): k for s, (k, _, _) in q.joins.items()} if q else None
-    aliases, dropped, alive, matches, totals, phase, stream = [root["occurrence"]], root["dropped"], {_j([root["physical_identity"]]): [root["physical_identity"]]}, dict[str, int](), obs.totals, 0, iter(events[3:])
+    aliases, dropped, alive, matches, totals, phase, stream = {root["occurrence"]: root["relation"]}, root["dropped"], {_j([root["physical_identity"]]): [root["physical_identity"]]}, dict[str, int](), obs.totals, 0, iter(events[3:])
     def check_casualty(ev: tuple[Any, ...], exp: str, fatal: str, truths: tuple[str, ...], pk: str) -> None:
         ck, cr, cf = ev
         require(ck == "Casualty" and (cr == exp if exp else cr.startswith(f"predicate {side}:")) and cf["fatal"] == fatal and cf["truth"] in truths and "value" in cf and type(no := cf["null_origin"]) is str and (no == "none" or bool(re.fullmatch(rf"base_null:{NAME}\.{NAME}", no)) or (no.startswith("left_null_ext:") and no[14:] in matches)) and type(cf["parent"]) in (list, tuple) and _j(cf["parent"]) == pk)
@@ -186,11 +186,11 @@ def checked_states(events: Events, side: str, scale: int, fetch: Callable[[int],
     for kind, ref, fields in stream:
         if kind == "Lookup":
             pid, alias = fields["partition_id"], fields["occurrence"]
-            require(phase == 0 and ref not in matches and ref.startswith(f"join {side}:") and type(pid) is int and pid >= 0 and type(alias) is str and bool(alias) and alias not in aliases)
+            require(phase == 0 and ref not in matches and ref.startswith(f"join {side}:") and type(pid) is int and pid >= 0 and type(alias) is str and bool(re.fullmatch(NAME, alias)) and alias not in aliases)
             pref, occ, digest, ids, rel, winners, fates = cache.get((side, pid)) or cache.setdefault((side, pid), check_partition(fetch(pid), side, refs or None))
             require((pref, occ, digest) == (ref, alias, fields["partition_sha256"]))
             obs.fates[rel][ref], classes[alias] = fates, winners
-            aliases.append(alias)
+            aliases[alias] = rel
             matches[ref], next_alive, jkind = len(ids), dict[str, list[Any]](), ""
             for pk, pv in alive.items():
                 jk, jr, jf = next(stream, ("", "", {}))
@@ -208,10 +208,10 @@ def checked_states(events: Events, side: str, scale: int, fetch: Callable[[int],
             del alive[pk]
         else:
             phase, row, args, g, u = 2, fields["membership"], fields["operands"], fields["group"], fields["units"]
-            require(kind == "Terminal" and ref == measure[1] and type(row) is dict and row.keys() == set(aliases) and (g is None or type(g) is str) and type(args) is list and len(args) == arity and (tk := _j([row[a] for a in aliases])) in alive)
+            require(kind == "Terminal" and ref == measure[1] and type(row) is dict and row.keys() == aliases.keys() and (g is None or type(g) is str) and type(args) is list and len(args) == arity and (tk := _j([row[a] for a in aliases])) in alive)
             del alive[tk]
             witnesses = {a: classes[a] or (tuple(row[a]),) for a in classes if valid_id(row[a])}
-            for a, join in zip(aliases[1:], matches, strict=True):
+            for a, join in zip(list(aliases)[1:], matches, strict=True):
                 if a in witnesses:
                     obs.witnesses[witnesses[a]].add(join)
             _, mult, nonnull, total = totals.get(g, ABSENT)
@@ -223,11 +223,11 @@ def checked_states(events: Events, side: str, scale: int, fetch: Callable[[int],
                 totals[g] = State(True, mult + 1, nonnull + (u is not None), total if u is None else (total or 0) + u)
             for role, source, vals in (("group", group, [g]), ("measure", measure, args)):
                 for name, val in zip(source[2]["columns"], vals, strict=True):
-                    a, _, rel, col = re.split(r"[@:.]", name)
+                    a, rel, col = name.partition("@")[0], name.partition(":")[2].partition(".")[0], name.partition(":")[2].partition(".")[2]
                     if a in witnesses:
                         obs.bound[role].add(witnesses[a])
                     require(tuple(next(stream, ())) == ("Origin " + role, source[1], {"occurrence": a, "relation": rel, "column": col, "witness": row[a], "value": val}))
-    require(not alive and dropped is (not totals) and (not sources or list(matches) == [r for r in sources if r.startswith("join ")]))
+    require(not alive and dropped is (not totals) and (not sources or list(matches) == [r for r in sources if r.startswith("join ")]) and all(aliases.get(c.partition("@")[0]) == c.partition(":")[2].partition(".")[0] for e in (group, measure) for c in e[2]["columns"]))
     return obs
 def explain(fact_id: int, payload: dict[str, Any], scale: int, fetch: Callable[[int], Any], cache: dict[tuple[str, int], Partition],
             relation: str, bindings: dict[str, tuple[list[str], list[str], Query | None]]) -> FactEvidence:
