@@ -6,7 +6,7 @@ from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory, mkdtemp
 
-from .core.snapshot import connect, local
+from .core.snapshot import connect, local, local_dir
 
 OLD = """WITH picked AS (
     SELECT * FROM addresses
@@ -103,22 +103,15 @@ def _rollback(source: Path, dest: Path) -> None:
 
 
 def refactor(directory: str) -> None:
-    if not directory or "\x00" in directory:
-        raise ValueError("LOCAL_PATH")
-    root = Path(directory)
-    try:
-        exists = root.is_dir()
-    except OSError as error:
-        raise ValueError("LOCAL_PATH") from error
+    root, exists = local_dir(directory)
     remove_empty_root = False
     try:
         if not exists:
-            root = local(directory, True)
             root.mkdir()
             remove_empty_root = True
         names = ("snap.duckdb", "snap_ties.duckdb", "old.sql", "new.sql", "aggregate_test.sql")
         destinations = [local(str(root / name), True) for name in names]
-        with TemporaryDirectory(prefix=".tieout-", dir=destinations[0].parent) as work, ExitStack() as rollback:
+        with TemporaryDirectory(prefix=".tieout-", dir=root) as work, ExitStack() as rollback:
             staged = [Path(work) / name for name in names]
             snap, ties, old, new, aggregate = staged
             with connect(str(snap)) as db:

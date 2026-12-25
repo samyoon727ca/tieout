@@ -257,7 +257,7 @@ def test_inconsistent_source_coordinates_rejected(case, mutation):
     case.queries(SIMPLE, new)
     changed(case, "review.duckdb")
     show = case.show(20)
-    assert show.returncode == 0 and "Casualty: predicate new:2:7-2:12 'id=10'" in show.stdout
+    assert show.returncode == 0 and not show.stderr and "Casualty: predicate new:2:7-2:12 'id=10'" in show.stdout
     invalid(case, 20, mutation)
 
 def test_corrupted_joins_units_and_side_sources(case):
