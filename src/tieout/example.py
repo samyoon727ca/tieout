@@ -1,10 +1,10 @@
 """Build the synthetic refactor demonstration with local, offline DuckDB."""
 
 import os
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from shutil import copyfile
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 from .core.snapshot import connect, local
 
@@ -85,6 +85,23 @@ INSERT INTO channels VALUES (1, 1), (2, 2), (3, 2);
 """
 
 
+def _rollback(source: Path, dest: Path) -> None:
+    with suppress(OSError):
+        original = source.lstat()
+        if not os.path.samestat(original, dest.lstat()):
+            return
+        # Claim the entry before unlinking. A replacement racing the rename
+        # must survive even if another writer also takes the name back.
+        folder = Path(mkdtemp(prefix=".tieout-", dir=dest.parent))
+        try:
+            claimed = dest.rename(folder / dest.name)
+            if not os.path.samestat(original, claimed.lstat()):
+                os.link(claimed, dest, follow_symlinks=False)
+            claimed.unlink()
+        finally:
+            folder.rmdir()
+
+
 def refactor(directory: str) -> None:
     if not directory or "\x00" in directory:
         raise ValueError("LOCAL_PATH")
@@ -93,16 +110,17 @@ def refactor(directory: str) -> None:
         exists = root.is_dir()
     except OSError as error:
         raise ValueError("LOCAL_PATH") from error
-    created, linked, published = False, list[Path](), False
+    remove_empty_root = False
     try:
         if not exists:
             root = local(directory, True)
             root.mkdir()
-            created = True
+            remove_empty_root = True
         names = ("snap.duckdb", "snap_ties.duckdb", "old.sql", "new.sql", "aggregate_test.sql")
         destinations = [local(str(root / name), True) for name in names]
-        with TemporaryDirectory(prefix=".tieout-", dir=destinations[0].parent) as work:
-            snap, ties, old, new, aggregate = (Path(work) / name for name in names)
+        with TemporaryDirectory(prefix=".tieout-", dir=destinations[0].parent) as work, ExitStack() as rollback:
+            staged = [Path(work) / name for name in names]
+            snap, ties, old, new, aggregate = staged
             with connect(str(snap)) as db:
                 db.execute("SET threads=1; SET enable_external_access=false; BEGIN; " + SEED)
                 db.commit()
@@ -111,19 +129,14 @@ def refactor(directory: str) -> None:
                 db.execute("SET threads=1; SET enable_external_access=false; UPDATE addresses SET created_at = '2025-02-01' WHERE address_id = 91")
             for path, sql in ((old, OLD), (new, NEW), (aggregate, AGGREGATE.format(old=OLD, new=NEW))):
                 path.write_bytes(sql.encode("utf-8"))
-            for name, dest in zip(names, destinations, strict=True):
-                os.link(Path(work) / name, dest)
-                linked.append(dest)
-        published = True
-    except FileExistsError as error:
-        raise ValueError("OUTPUT_EXISTS") from error
+            for source, dest in zip(staged, destinations, strict=True):
+                os.link(source, dest)
+                rollback.callback(_rollback, source, dest)
+            rollback.pop_all()
+        remove_empty_root = False
     except OSError as error:
-        raise ValueError("OUTPUT_PUBLISH") from error
+        raise ValueError("OUTPUT_EXISTS" if isinstance(error, FileExistsError) else "OUTPUT_PUBLISH") from error
     finally:
-        if not published:
-            for path in linked:
-                with suppress(OSError):
-                    path.unlink(missing_ok=True)
-            if created:
-                with suppress(OSError):
-                    root.rmdir()
+        if remove_empty_root:
+            with suppress(OSError):
+                root.rmdir()

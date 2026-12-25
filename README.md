@@ -18,9 +18,10 @@ python -m pip install --no-index --no-deps --no-build-isolation .
 
 ## Run the $96,320 refactor demo
 
-Run these commands from a disposable directory with the environment activated.
-The example writes two SQL queries, a clean snapshot, a tied snapshot and an
-independent aggregate test. Choose a destination where those five files are free.
+Run these commands in a disposable directory with the environment activated.
+Tieout writes two queries, two snapshots and an aggregate test. Existing files
+block publication. If another writer prevents rollback from restoring a file,
+look for it in `demo/.tieout-*/`.
 
 ```sh
 tieout example refactor demo
@@ -41,12 +42,9 @@ tieout old.sql old.sql --db snap_ties.duckdb --fact orders.order_id \
 test "$status" -eq 3
 ```
 
-Both queries return the same total for each region. Thirty-seven orders move
-East to West and 52 move West to East, carrying $18,420 in each direction.
-Fourteen North losses offset nine North duplications at $29,740 each. The report
-shows zero net and $96,320 gross across 112 changed orders. Inspection shows
-order 10482 moving $612 from East to West and identifies both candidate addresses
-and their ranks. The tied self-comparison stops at the tie audit.
+All four regional totals match. The 37 East-to-West and 52 West-to-East orders offset
+at $18,420 each way. In North, 14 losses and nine duplications offset at $29,740 per side.
+The 112 changes total $96,320 gross and $0 net. Inspect order 10482 for a $612 move.
 
 ## Compare your own SQL
 
@@ -92,10 +90,8 @@ without executing its stored SQL.
 
 ## Verify the release
 
-Run the checks from the checkout with the environment activated and the
-dependencies installed. CI executes this suite on Ubuntu with Python 3.11 and
-3.12. The Linux network namespace covers pytest, the installed subprocess and
-native DuckDB.
+Run the Ubuntu CI checks from the checkout with Python 3.11 and 3.12.
+The network namespace isolates pytest, the installed CLI and native DuckDB.
 
 ```sh
 ruff check
@@ -104,16 +100,8 @@ sudo unshare --net --setgid="$(id -g)" --setuid="$(id -u)" \
     env PATH="$PATH" GITHUB_ACTIONS=true pytest -q
 ```
 
-For a local check without the Linux namespace, run `pytest -q`. To run just the
-installed demo and the timed scale smoke test, use the same namespace command
-with the following pytest arguments.
-
-```sh
-pytest -q -s tests/test_example.py tests/test_replay.py -k 'v18 or million'
-```
-
-V18 installs into a disposable workspace offline, runs `aggregate_test.sql`
-independently, checks report bytes and compares review tables in canonical row
-order. The suite also runs the V01–V20 matrix, clean-room SQL compatibility cases,
-six generated properties and the million-order snapshot with a 100-fact evidence
-slice. Scale elapsed time is reported for information. [CHARTER.md §5](CHARTER.md#5-milestone-1-verification--demo-contract)
+Run `pytest -q` locally. Use `pytest -q -s -k 'v18 or million'` for just the demo and scale test.
+V18 installs offline, executes `aggregate_test.sql` independently and checks report bytes
+and ordered review tables. [CHARTER.md §5](CHARTER.md#5-milestone-1-verification--demo-contract)
+covers V01–V20, SQL compatibility, six generated properties and the timed million-order
+test with 100 changed facts and no time limit.

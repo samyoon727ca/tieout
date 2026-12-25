@@ -305,7 +305,7 @@ def test_example_refactor_errors(tmp_path, monkeypatch, capsys):
     (existing / "keep.txt").write_text("ok")
     for target, fail_at, err, token, expected in (
         (existing, 0, OSError(errno.ENOTSUP, "unsupported"), "OUTPUT_PUBLISH\n", {"keep.txt"}),
-        (existing, 2, None, "OUTPUT_EXISTS\n", {"keep.txt", "old.sql"}),
+        (existing, 2, None, "OUTPUT_EXISTS\n", {"keep.txt", "snap.duckdb", "old.sql"}),
         (tmp_path / "fresh", 1, OSError(errno.ENOTSUP, "unsupported"), "OUTPUT_PUBLISH\n", None),
     ):
         calls = 0
@@ -315,6 +315,9 @@ def test_example_refactor_errors(tmp_path, monkeypatch, capsys):
             if calls == _fail_at:
                 if _err is not None:
                     raise _err
+                replacement = tmp_path / "replacement"
+                replacement.write_text("other writer")
+                replacement.replace(existing / "snap.duckdb")
                 Path(dst).write_text("racer")
             else:
                 calls += 1
@@ -325,3 +328,4 @@ def test_example_refactor_errors(tmp_path, monkeypatch, capsys):
         assert cli.main() == 2 and capsys.readouterr() == ("", token) and calls == fail_at
         assert not target.exists() if expected is None else {p.name for p in target.iterdir()} == expected
     assert (existing / "old.sql").read_text() == "racer"
+    assert (existing / "snap.duckdb").read_text() == "other writer"
