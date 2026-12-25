@@ -90,18 +90,13 @@ without executing its stored SQL.
 
 ## Verify the release
 
-Run the Ubuntu CI checks from the checkout with Python 3.11 and 3.12.
-The network namespace isolates pytest, the installed CLI and native DuckDB.
+On Ubuntu with Python 3.11 and 3.12, CI runs Ruff, strict mypy, pytest, the
+installed CLI and native DuckDB in a network namespace with no external access.
 
 ```sh
-ruff check
-mypy
 sudo unshare --net --setgid="$(id -g)" --setuid="$(id -u)" \
-    env PATH="$PATH" GITHUB_ACTIONS=true pytest -q
+  env PATH="$PATH" GITHUB_ACTIONS=true sh -eu -c 'ruff check && mypy && pytest -q'
 ```
 
-Run `pytest -q` locally. Use `pytest -q -s -k 'v18 or million'` for just the demo and scale test.
-V18 installs offline, executes `aggregate_test.sql` independently and checks report bytes
-and ordered review tables. [CHARTER.md §5](CHARTER.md#5-milestone-1-verification--demo-contract)
-covers V01–V20, SQL compatibility, six generated properties and the timed million-order
-test with 100 changed facts and no time limit.
+Run `pytest -q -s -k 'v18 or million'` for the offline demo and million-order test.
+The scale test checks 100 changed facts and reports elapsed time without a time limit.

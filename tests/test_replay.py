@@ -28,9 +28,9 @@ def reconstruct(case, old, new, *files):
         return summary, run_phase2(a, left, b, right, summary)
 
 
-def cli(case, summary, limit=None, overflow=False, extra=()):
+def cli(case, summary, limit=None, overflow=False, extra=(), timeout=120):
     flags = [] if limit is None else ["--evidence-budget", str(limit)]
-    run = case.cli(*flags, *extra, out="review.duckdb" if overflow else None, raw=True)
+    run = case.cli(*flags, *extra, out="review.duckdb" if overflow else None, raw=True, timeout=timeout)
     expected = 5 if overflow else (0 if summary.identical else 1)
     assert run.returncode == expected and not run.stderr and not case.out.exists(), (run.stdout, run.stderr)
     assert (format_summary(summary) + "\n").encode() in run.stdout
@@ -333,7 +333,8 @@ def test_million_order_snapshot_and_restricted_evidence(case, record_property):
         ordinary, deduped = (stage.operation for stage in trace.stages)
         assert set(ordinary.partitions) == set(deduped.partitions) == set(range(100))
         assert all(len(rows) == 2 for dim in (ordinary, deduped) for rows in dim.partitions.values())
-    assert e.retained == 2700 <= 32 * len(s.changed_facts) and cli(case, s, 2700) == cli(case, s, 2699, True)
+    assert e.retained == 2700 <= 32 * len(s.changed_facts)
+    assert cli(case, s, 2700, timeout=None) == cli(case, s, 2699, True, timeout=None)
     elapsed = perf_counter() - started
     record_property("million_order_seconds", elapsed)
     print(f"Million-order verification ran in {elapsed:.2f} seconds")

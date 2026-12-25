@@ -44,12 +44,12 @@ class Case:
                                   out=str(self.out), parquet=files, fact="orders.id",
                                   by="region", measure="revenue")
 
-    def cli(self, *extra, fact="orders.id", db="snap.duckdb", out=None, raw=False):
+    def cli(self, *extra, fact="orders.id", db="snap.duckdb", out=None, raw=False, timeout=120):
         flags = ["--out", out] if out is not None else []
         return subprocess.run(
             [str(Path(sys.executable).with_name("tieout")), "old.sql", "new.sql", "--db", db, "--fact", fact,
              "--by", "region", "--measure", "revenue", *flags, *extra],
-            cwd=self.root, capture_output=True, text=not raw, timeout=120, check=False,
+            cwd=self.root, capture_output=True, text=not raw, timeout=timeout, check=False,
         )
 
     def show(self, fact_id, review="review.duckdb", raw=False):
