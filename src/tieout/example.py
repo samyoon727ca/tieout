@@ -1,6 +1,7 @@
 """Build the synthetic refactor demonstration with local, offline DuckDB."""
 
 import os
+from contextlib import suppress
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
@@ -85,26 +86,44 @@ INSERT INTO channels VALUES (1, 1), (2, 2), (3, 2);
 
 
 def refactor(directory: str) -> None:
-    root = Path(directory)
-    if not directory:
+    if not directory or "\x00" in directory:
         raise ValueError("LOCAL_PATH")
-    if not root.is_dir():
-        root = local(directory, True)
-        root.mkdir()
-    names = ("snap.duckdb", "snap_ties.duckdb", "old.sql", "new.sql", "aggregate_test.sql")
-    destinations = [local(str(root / name), True) for name in names]
-    with TemporaryDirectory(prefix=".tieout-", dir=destinations[0].parent) as work:
-        snap, ties, old, new, aggregate = (Path(work) / name for name in names)
-        with connect(str(snap)) as db:
-            db.execute("SET threads=1; SET enable_external_access=false; BEGIN; " + SEED)
-            db.commit()
-        copyfile(snap, ties)
-        with connect(str(ties)) as db:
-            db.execute("SET enable_external_access=false; UPDATE addresses SET created_at = '2025-02-01' WHERE address_id = 91")
-        for path, sql in ((old, OLD), (new, NEW), (aggregate, AGGREGATE.format(old=OLD, new=NEW))):
-            path.write_bytes(sql.encode("utf-8"))
-        try:
+    root = Path(directory)
+    try:
+        exists = root.is_dir()
+    except OSError as error:
+        raise ValueError("LOCAL_PATH") from error
+    created, linked, published = False, list[Path](), False
+    try:
+        if not exists:
+            root = local(directory, True)
+            root.mkdir()
+            created = True
+        names = ("snap.duckdb", "snap_ties.duckdb", "old.sql", "new.sql", "aggregate_test.sql")
+        destinations = [local(str(root / name), True) for name in names]
+        with TemporaryDirectory(prefix=".tieout-", dir=destinations[0].parent) as work:
+            snap, ties, old, new, aggregate = (Path(work) / name for name in names)
+            with connect(str(snap)) as db:
+                db.execute("SET threads=1; SET enable_external_access=false; BEGIN; " + SEED)
+                db.commit()
+            copyfile(snap, ties)
+            with connect(str(ties)) as db:
+                db.execute("SET threads=1; SET enable_external_access=false; UPDATE addresses SET created_at = '2025-02-01' WHERE address_id = 91")
+            for path, sql in ((old, OLD), (new, NEW), (aggregate, AGGREGATE.format(old=OLD, new=NEW))):
+                path.write_bytes(sql.encode("utf-8"))
             for name, dest in zip(names, destinations, strict=True):
                 os.link(Path(work) / name, dest)
-        except FileExistsError as error:
-            raise ValueError("OUTPUT_EXISTS") from error
+                linked.append(dest)
+        published = True
+    except FileExistsError as error:
+        raise ValueError("OUTPUT_EXISTS") from error
+    except OSError as error:
+        raise ValueError("OUTPUT_PUBLISH") from error
+    finally:
+        if not published:
+            for path in linked:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+            if created:
+                with suppress(OSError):
+                    root.rmdir()

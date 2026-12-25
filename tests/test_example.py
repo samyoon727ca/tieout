@@ -1,4 +1,5 @@
 """M1 §5.1, using a fresh offline install and an independent demo oracle."""
+import errno
 import json
 import os
 import shutil
@@ -8,6 +9,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from test_reconcile import dump_artifact
+
+from tieout import cli
 
 FLAGS = ("--fact", "orders.order_id", "--measure", "revenue", "--by", "region", "--unit", "$")
 FINGERPRINTS = {
@@ -291,3 +294,34 @@ with duckdb.connect('snap.duckdb', read_only=True, config=flags) as db:
     assert run([tieout, "example", "refactor", "."], 2, stderr=b"OUTPUT_EXISTS\n") == b""
     assert {p.name for p in demo.iterdir()} == names | {review.name}
     assert {name: (demo / name).read_bytes() for name in names} == original
+
+
+def test_example_refactor_errors(tmp_path, monkeypatch, capsys):
+    for bad in ("", "demo\x00bad", str(tmp_path / ("a" * 300))):
+        monkeypatch.setattr(sys, "argv", ["tieout", "example", "refactor", bad])
+        assert cli.main() == 2 and capsys.readouterr() == ("", "LOCAL_PATH\n")
+    existing, real_link = tmp_path / "existing", os.link
+    existing.mkdir()
+    (existing / "keep.txt").write_text("ok")
+    for target, fail_at, err, token, expected in (
+        (existing, 0, OSError(errno.ENOTSUP, "unsupported"), "OUTPUT_PUBLISH\n", {"keep.txt"}),
+        (existing, 2, None, "OUTPUT_EXISTS\n", {"keep.txt", "old.sql"}),
+        (tmp_path / "fresh", 1, OSError(errno.ENOTSUP, "unsupported"), "OUTPUT_PUBLISH\n", None),
+    ):
+        calls = 0
+
+        def flaky_link(src, dst, *, _fail_at=fail_at, _err=err):
+            nonlocal calls
+            if calls == _fail_at:
+                if _err is not None:
+                    raise _err
+                Path(dst).write_text("racer")
+            else:
+                calls += 1
+            real_link(src, dst)
+
+        monkeypatch.setattr(os, "link", flaky_link)
+        monkeypatch.setattr(sys, "argv", ["tieout", "example", "refactor", str(target)])
+        assert cli.main() == 2 and capsys.readouterr() == ("", token) and calls == fail_at
+        assert not target.exists() if expected is None else {p.name for p in target.iterdir()} == expected
+    assert (existing / "old.sql").read_text() == "racer"
