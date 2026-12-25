@@ -27,7 +27,7 @@ def compare_threads(case, *extra):
     return runs[0]
 def changed(case, out=None):
     run = case.cli("--unit", "$", out=out)
-    assert run.returncode == 1 and not run.stderr, (run.stdout, run.stderr)
+    assert run.returncode == 1 and not run.stderr and "Phase 1 summary: changes detected\nCheck A: passed\n" in run.stdout and "Check B: passed\nCheck C: passed\n" in run.stdout, (run.stdout, run.stderr)
     if out is not None:
         assert (case.root / out).is_file()
     return run.stdout
@@ -112,7 +112,7 @@ def test_offsets_sorting_and_exit_codes(case):
     case.queries(SIMPLE, SIMPLE)
     assert (clean := case.cli("--unit", "$", out="review.duckdb")).returncode == 0 and not clean.stderr and "Unexplained $0.00 (0 facts)\nCheck B: passed\nCheck C: passed\n" in clean.stdout
     assert (empty := dump_artifact(case.out))["cohort"] == [] and empty["fact_delta"] == [] and empty["evidence"] == [] and len(empty["sources"]) > 0
-    assert (run := case.show(1)).returncode == 2 and run.stderr == "FACT_NOT_FOUND\n"
+    assert (run := case.show(1)).returncode == 2 and not run.stdout and run.stderr == "FACT_NOT_FOUND\n"
 
 def test_uncovered_zero_gross_and_invariants():
     s = Phase1Summary(2, True, False, {"E": 0}, {"E": 0}, {(1, "E"): State(True, 1, 1, 0)}, {(1, "E"): State(True, 2, 2, 0)}, frozenset({1}), frozenset({1}), {1: 0}, {"E": 0}, 0, 0)
@@ -159,7 +159,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     assert all(needle in s1.stdout for needle in ("Fact 10482:", "Side old:", "Side new:", "'a.label'", "'sum(o.amount)'", "order by created desc", "order by updated desc", "physical_identity=('addresses', 0)", "physical_identity=('addresses', 1)", "'aid': 88", "'aid': 91", "rank=1", "rank=2", "rank=3", "Filtered:", "physical_identity=('addresses', 3)"))
     assert all(x in s1.stdout for x in ("'address id': 88", "'address id': 91", "00000000-0000-0000-0000-000000000088", "00000000-0000-0000-0000-000000000091"))
     assert all(secret not in s1.stdout and secret not in str(tables["partitions"]) and secret not in str(tables["evidence"]) for secret in ("personal_note", "secret-note"))
-    assert (s2 := case.show(20)).returncode == 0 and "Casualty:" in s2.stdout and "truth='NULL'" in s2.stdout and "base_null:orders.status" in s2.stdout and "dropped=True" in s2.stdout
+    assert (s2 := case.show(20)).returncode == 0 and not s2.stderr and "Casualty:" in s2.stdout and "truth='NULL'" in s2.stdout and "base_null:orders.status" in s2.stdout and "dropped=True" in s2.stdout
     with connect(str(case.out)) as db:
         db.execute("""UPDATE cohort SET movement_shape='transfer_1_to_1(-,+)',
                     signature=replace(signature,'transfer_1_to_1','transfer_1_to_1(-,+)')
@@ -176,13 +176,13 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     invalid(case, 10482, "UPDATE evidence SET payload_json=replace(payload_json, '\"Lookup\"', '\"Other\"') WHERE fact_id=10482")
     case.out.write_bytes(before)
     case.queries("select region, count(*) as revenue from orders group by region", "select region, count(status) as revenue from orders where id <= 10482 group by region")
-    assert case.cli(out="cnt.duckdb").returncode == 1
-    assert (sh := case.show(2**127 - 1, review="cnt.duckdb")).returncode == 0 and "count_star" in sh.stdout and "membership=" in sh.stdout and "dropped=True" in sh.stdout
+    assert (cnt := case.cli(out="cnt.duckdb")).returncode == 1 and not cnt.stderr and cnt.stdout.startswith("Phase 1 summary: changes detected\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in cnt.stdout and (case.root / "cnt.duckdb").is_file()
+    assert (sh := case.show(2**127 - 1, review="cnt.duckdb")).returncode == 0 and not sh.stderr and "count_star" in sh.stdout and "membership=" in sh.stdout and "dropped=True" in sh.stdout
     invalid(case, 2**127 - 1, "UPDATE evidence SET payload_json=replace(payload_json, 'membership', 'missing')", review="cnt.duckdb")
     with connect(str(case.out)) as db:
         db.execute("UPDATE meta SET value = ? WHERE key = 'sql'", [json.dumps({"old": "INSTALL httpfs; CREATE TABLE pwned(x INT)", "new": "DROP TABLE meta"})])
     sentinel = case.out.read_bytes()
-    assert case.show(10482).returncode == 0 and case.out.read_bytes() == sentinel and case.cli(out="review.duckdb").returncode == 2 and case.out.read_bytes() == sentinel
+    assert (sh := case.show(10482)).returncode == 0 and not sh.stderr and sh.stdout == s1.stdout and case.out.read_bytes() == sentinel and (dup := case.cli(out="review.duckdb")).returncode == 2 and not dup.stdout and dup.stderr == "OUTPUT_EXISTS\n" and case.out.read_bytes() == sentinel
     rec, missing = core.reconcile(summ, ev), case.root / "missing.duckdb"
     for bad in (rec._replace(partitions=tuple(map(lose_opposing_winner, rec.partitions))), rec._replace(partitions=()), rec._replace(partitions=rec.partitions[:1]), rec._replace(partitions=tuple(p[:1] for p in rec.partitions)), rec._replace(partitions=tuple(reversed(rec.partitions)))):
         reject_publish(case, ev, summ, bad, missing)
@@ -197,7 +197,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
 
 def test_unsupported_link(case, monkeypatch):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
-    assert case.cli(out="good.duckdb").returncode == 1 and case.show(20, review="good.duckdb").returncode == 0
+    assert (run := case.cli(out="good.duckdb")).returncode == 1 and not run.stderr and run.stdout.startswith("Phase 1 summary: changes detected\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout and (case.root / "good.duckdb").is_file() and (sh := case.show(20, review="good.duckdb")).returncode == 0 and not sh.stderr and sh.stdout.startswith("Fact 20:")
     (case.root / "sitecustomize.py").write_text("import errno, os\ndef fail(*args): raise OSError(errno.ENOTSUP, 'unsupported')\nos.link = fail\n")
     monkeypatch.setenv("PYTHONPATH", str(case.root))
     assert case.reject(2) == "OUTPUT_PUBLISH\n" and not list(case.root.glob(".tieout-*"))
@@ -210,12 +210,12 @@ def test_show_fence_propagates_exit_6(factory, tmp_path, monkeypatch, capsys):
 
 def test_malformed_artifacts_rejected(case):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
-    assert case.cli(out="good.duckdb").returncode == 1
+    assert (run := case.cli(out="good.duckdb")).returncode == 1 and not run.stderr and run.stdout.startswith("Phase 1 summary: changes detected\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout and (case.root / "good.duckdb").is_file()
     good = (case.root / "good.duckdb").read_bytes()
-    assert all((r := case.show(f, review="good.duckdb")).returncode == 2 and r.stderr == "CONTRACT\n" for f in ("abc", "1.5", "1_0", str(2**127)))
-    assert all((r := case.show(20, review=p)).returncode == 2 and r.stderr == "LOCAL_PATH\n" for p in ("missing.duckdb", "s3://bucket/a.duckdb", "*.duckdb"))
+    assert all((r := case.show(f, review="good.duckdb")).returncode == 2 and not r.stdout and r.stderr == "CONTRACT\n" for f in ("abc", "1.5", "1_0", str(2**127)))
+    assert all((r := case.show(20, review=p)).returncode == 2 and not r.stdout and r.stderr == "LOCAL_PATH\n" for p in ("missing.duckdb", "s3://bucket/a.duckdb", "*.duckdb"))
     (case.root / "corrupt.duckdb").write_bytes(b"not a duckdb file")
-    assert case.show(20, review="corrupt.duckdb").returncode == 2
+    assert (r := case.show(20, review="corrupt.duckdb")).returncode == 2 and not r.stdout and r.stderr == "INVALID_ARTIFACT\n"
     mutations = ["UPDATE meta SET value='true' WHERE key='summary'", "UPDATE meta SET value='\"abc\"' WHERE key='versions'", "UPDATE meta SET value=replace(value, 'orders.id', 'orders') WHERE key='contract'", "UPDATE fact_delta SET gross='-1'", "UPDATE fact_delta SET gross='00'", *(f"UPDATE evidence SET payload_json=replace(payload_json, 'Origin {role}', 'Other')" for role in ("group", "measure")), "UPDATE evidence SET payload_json=replace(payload_json, 'orders@orders:orders.region', 'orders.orders:orders@region')", "UPDATE evidence SET payload_json=replace(payload_json, 'orders@orders:orders.amount', 'orders.orders:orders@amount')",
         "DROP TABLE evidence", "CREATE TABLE extra(x INT)", "CREATE VIEW sneaky AS SELECT 1 AS x", "CREATE MACRO evil(x) AS x + 1", "DROP TABLE meta; CREATE VIEW meta AS SELECT 'format' AS key, '\"tieout.review\"' AS value", "DROP TABLE evidence; CREATE TABLE evidence(fact_id BIGINT, categories_json VARCHAR, payload_json VARCHAR)", "UPDATE meta SET value = '1' WHERE key = 'schema_version'", "UPDATE meta SET value = '\"other\"' WHERE key = 'format'", "UPDATE meta SET value = '{\"check_a\":\"passed\",\"check_b\":\"failed\",\"check_c\":\"passed\",\"reconciled\":false}' WHERE key = 'checks'", "UPDATE meta SET value = '{bad json' WHERE key = 'summary'", "UPDATE evidence SET payload_json = '{bad json' WHERE fact_id = 20", "DELETE FROM evidence WHERE fact_id = 20", "DELETE FROM cohort", "DELETE FROM sources", "UPDATE sources SET text=NULL", "UPDATE sources SET text=' ' WHERE side='new'",
         *(f"UPDATE fact_delta SET states_json='[[null,[{state}],[false,0,0,null]]]'" for state in ("true,-7,0,null", "true,1,2,1", "true,1,0,false", "1,1,0,null", "true,true,0,null", "true,1,0.0,null")), "UPDATE meta SET value = '[]' WHERE key = 'versions'", "UPDATE fact_delta SET states_json = '[]'", "DELETE FROM meta WHERE key = 'contract'", "UPDATE cohort SET vector_json='{bad'", "UPDATE cohort SET vector_json='[]'", "UPDATE cohort SET vector_json='[[null,1.5]]'", "UPDATE cohort SET vector_json='[[null,true]]'", "UPDATE cohort SET vector_json='[[null,999999]]'", "UPDATE cohort SET gross='-1'", "UPDATE cohort SET gross='00'", "UPDATE cohort SET gross='10'", "UPDATE cohort SET fact_count=0", "UPDATE cohort SET movement_shape='gain'", "UPDATE cohort SET signature=replace(signature,'structural','gain')"]
@@ -257,7 +257,7 @@ def test_corrupted_joins_units_and_side_sources(case):
     case.execute("create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), status varchar); insert into orders values (1,1,'East',10.00,'ok'), (20,2,'East',10.00,NULL); create or replace table dim as select * from (values (1,'East'), (2,'East')) t(customer,label)")
     s, ev = reconstruct(case, q_join := "select d.label as region, sum(o.amount) as revenue from orders o join dim d on o.customer=d.customer group by d.label", q_join.replace("group by", "where o.id<0 group by"))
     rec, _ = core.reconcile(s, ev), changed(case, case.out)
-    assert (s1 := case.show(1)).returncode == 0 and "fact_id=1 " in s1.stdout and "('dim', 0)" in s1.stdout
+    assert (s1 := case.show(1)).returncode == 0 and not s1.stderr and "fact_id=1 " in s1.stdout and "('dim', 0)" in s1.stdout
     raw, swapped = case.out.read_bytes(), rec.facts | {1: rec.facts[20], 20: rec.facts[1]}
     with pytest.raises(core.ReconcileError):
         core.check_coverage(s, swapped, rec.partitions, (ev.old.query, ev.new.query))
@@ -286,5 +286,5 @@ def test_null_join_key_ignores_shared_filtered_candidate(case):
         case.queries(old, f"with c as (select * from dim where active = true) select c2.label as region, sum(o.amount) as revenue from orders o {joins} group by c2.label")
         assert "Cohort 1: gross $50.00" in (report := changed(case, case.out)) and report.count("unmatched_key") == 2 and "filtered_in_dim" not in report
         s1, s2 = case.show(1), case.show(2)
-        assert s1.returncode == 0 and "counter_witnesses=[] key=None occurrence='c2'" in s1.stdout and "Filtered:" not in s1.stdout and "filtered_in_dim" not in s1.stdout
-        assert s2.returncode == 0 and "key=10 occurrence='c1'" in s2.stdout and "Filtered:" in s2.stdout and "('dim', 0)" in s2.stdout
+        assert s1.returncode == 0 and not s1.stderr and "counter_witnesses=[] key=None occurrence='c2'" in s1.stdout and "Filtered:" not in s1.stdout and "filtered_in_dim" not in s1.stdout
+        assert s2.returncode == 0 and not s2.stderr and "key=10 occurrence='c1'" in s2.stdout and "Filtered:" in s2.stdout and "('dim', 0)" in s2.stdout

@@ -319,9 +319,6 @@ def test_million_order_snapshot_and_restricted_evidence(case, record_property):
         select d.label as region, sum(o.amount) as revenue from orders o
         join copies c on c.k=o.customer join d on o.customer=d.customer group by d.label"""
     s, e = reconstruct(case, sql.format("asc"), sql.format("desc"))
-    elapsed = perf_counter() - started
-    record_property("million_order_seconds", elapsed)
-    print(f"Million-order verification ran in {elapsed:.2f} seconds")
     assert len(s.old_contributions) == len(s.new_contributions) == 1_000_000
     assert s.old_outputs == {"East": 2_000_000}
     assert s.new_outputs == {"East": 1_999_800, "West": 200}
@@ -336,7 +333,10 @@ def test_million_order_snapshot_and_restricted_evidence(case, record_property):
         ordinary, deduped = (stage.operation for stage in trace.stages)
         assert set(ordinary.partitions) == set(deduped.partitions) == set(range(100))
         assert all(len(rows) == 2 for dim in (ordinary, deduped) for rows in dim.partitions.values())
-    assert e.retained == 2700 <= 32 * len(s.changed_facts)
+    assert e.retained == 2700 <= 32 * len(s.changed_facts) and cli(case, s, 2700) == cli(case, s, 2699, True)
+    elapsed = perf_counter() - started
+    record_property("million_order_seconds", elapsed)
+    print(f"Million-order verification ran in {elapsed:.2f} seconds")
 
 
 def test_role_specific_keys_and_predicates(case):

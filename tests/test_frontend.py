@@ -121,7 +121,7 @@ group by d.b"""
     case.queries(SIMPLE, sql)
     assert case.reject(6) == "new:3:1 GROUP\n"
     case.queries(SIMPLE, sql.replace("d.b", "d.a"))
-    assert case.cli().returncode == 1
+    assert (run := case.cli()).returncode == 1 and not run.stderr and run.stdout.startswith("Phase 1 summary: changes detected\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout and not case.out.exists()
 
 def test_v15_original_slices(case):
     sql = DEDUPE.replace("\n", "\r\n")
@@ -156,7 +156,7 @@ def test_v15_original_slices(case):
         assert refs == ["d.customer", "d.label", "d.price", "d.label"]
         expected = [(*s[1:], sql[s.start:s.end]) for s in query.sources]
     run = case.cli(out=case.out)
-    assert run.returncode == 0 and not run.stderr and run.stdout.startswith("Phase 1 summary: identical\n")
+    assert run.returncode == 0 and not run.stderr and run.stdout.startswith("Phase 1 summary: identical\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout
     assert case.out.exists()
     with connect(str(case.out), read_only=True) as db:
         for side in ("old", "new"):
@@ -181,7 +181,7 @@ def test_supported_queries_bind_in_duckdb(case, sql, measure):
     args = case.args()
     args.by, args.measure = "area" if sql == AREA else "region", measure
     case.queries(sql, sql)
-    assert case.cli("--by", args.by, "--measure", measure).returncode == 0
+    assert (run := case.cli("--by", args.by, "--measure", measure)).returncode == 0 and not run.stderr and run.stdout.startswith("Phase 1 summary: identical\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout and not case.out.exists()
     with snapshot(args) as snap:
         query = Query(sql, "old", snap, args)
         assert snap.db.execute(query.sql).fetchall()
@@ -219,7 +219,7 @@ def test_v14_catalog(case, ddl, reason):
 
 def test_default_text(case):
     case.execute("alter table orders add note varchar default 'GENERATED ALWAYS AS('")
-    assert case.cli().returncode == 0
+    assert (run := case.cli()).returncode == 0 and not run.stderr and run.stdout.startswith("Phase 1 summary: identical\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout and not case.out.exists()
 
 def test_v15_renamed_cte_key(case):
     sql = DEDUPE.replace("SELECT *", "SELECT a.customer AS key_col, label, price")

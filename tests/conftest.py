@@ -49,7 +49,7 @@ class Case:
         return subprocess.run(
             [str(Path(sys.executable).with_name("tieout")), "old.sql", "new.sql", "--db", db, "--fact", fact,
              "--by", "region", "--measure", "revenue", *flags, *extra],
-            cwd=self.root, capture_output=True, text=not raw, timeout=30, check=False,
+            cwd=self.root, capture_output=True, text=not raw, timeout=120, check=False,
         )
 
     def show(self, fact_id, review="review.duckdb", raw=False):
