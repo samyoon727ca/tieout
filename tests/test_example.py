@@ -254,3 +254,18 @@ def test_example_refactor_errors(tmp_path, monkeypatch, capsys):
         run_example(target, token)
         assert calls == fail_at and (not target.exists() if expected is None else {p.name for p in existing.iterdir()} == expected)
     assert (existing / "old.sql").read_text() == "racer" and (existing / "snap.duckdb").read_text() == "other writer"
+
+@pytest.mark.parametrize("probe", ["exists", "is_symlink"])
+def test_example_symlink_race(tmp_path, monkeypatch, capsys, probe):
+    (demo := tmp_path.resolve() / "demo").mkdir()
+    (demo / "keep.txt").write_text("ok")
+    link, escaped, original = demo / "old.sql", tmp_path / "escaped.sql", getattr(Path, probe)
+    def race(path):
+        if not (found := original(path)) and path == link:
+            path.symlink_to(escaped)
+        return found
+    monkeypatch.setattr(Path, probe, race)
+    monkeypatch.setattr(sys, "argv", ["tieout", "example", "refactor", str(demo)])
+    assert cli.main() == 2 and capsys.readouterr() == ("", "OUTPUT_EXISTS\n")
+    assert not escaped.exists() and not escaped.is_symlink() and link.readlink() == escaped
+    assert {p.name for p in demo.iterdir()} == {"keep.txt", "old.sql"} and (demo / "keep.txt").read_text() == "ok"

@@ -28,36 +28,32 @@ def connect(database: str = ":memory:", read_only: bool = False) -> duckdb.DuckD
         db.close()
         raise
 
-INVALID_PATH = re.compile(r"[:?*\[\]\\\x00]|^//").search
-
 def local(name: str, output: bool = False) -> Path:
-    if not name or INVALID_PATH(name):
+    return _local(name, output=output, directory=False)[0]
+
+def local_dir(name: str) -> tuple[Path, bool]:
+    return _local(name, output=True, directory=True)
+
+def _local(name: str, output: bool, directory: bool) -> tuple[Path, bool]:
+    invalid = re.compile(r"[:?*\[\]\\\x00]|^//").search
+    if not name or invalid(name):
         raise ValueError("LOCAL_PATH")
     path = Path(name)
     try:
-        if output and (path.exists() or path.is_symlink()):
-            raise ValueError("OUTPUT_EXISTS")
-        path = path.resolve(strict=not output)
-        valid = not INVALID_PATH(str(path)) and (path.parent.is_dir() if output else path.is_file())
+        existing_dir = directory and path.is_dir()
+        if output and not existing_dir:
+            path = path.parent.resolve(strict=True) / path.name
+            valid = not invalid(str(path)) and path.parent.is_dir()
+            if valid and (path.exists() or path.is_symlink()):
+                raise ValueError("OUTPUT_EXISTS")
+        else:
+            path = path.resolve(strict=True)
+            valid = not invalid(str(path)) and (path.is_dir() if directory else path.is_file())
     except (OSError, RuntimeError) as error:
         raise ValueError("LOCAL_PATH") from error
     if not valid:
         raise ValueError("LOCAL_PATH")
-    return path
-
-def local_dir(name: str) -> tuple[Path, bool]:
-    if not name or INVALID_PATH(name):
-        raise ValueError("LOCAL_PATH")
-    path = Path(name)
-    try:
-        if path.is_dir():
-            path = path.resolve(strict=True)
-            if INVALID_PATH(str(path)) or not path.is_dir():
-                raise ValueError("LOCAL_PATH")
-            return path, True
-    except (OSError, RuntimeError) as error:
-        raise ValueError("LOCAL_PATH") from error
-    return local(name, True), False
+    return path, existing_dir
 
 class Table(NamedTuple):
     sql: str
