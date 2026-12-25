@@ -32,6 +32,9 @@ class Predicate(NamedTuple):
     column: Column
     test: str
 
+def source_location(sql: str, i: int) -> tuple[int, int]:
+    return sql.count("\n", 0, i) + 1, i - sql.rfind("\n", 0, i)
+
 class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
     def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace):
@@ -76,7 +79,7 @@ class Query:
             raise Fence(f"{side}:{line}:{col} PARSE") from error
 
     def location(self, i: int) -> tuple[int, int]:
-        return self.sql.count("\n", 0, i) + 1, i - self.sql.rfind("\n", 0, i)
+        return source_location(self.sql, i)
 
     def mark(self, kind: str, start: int) -> Source:
         begin, end = self.starts[start], self.ends[self.i]
