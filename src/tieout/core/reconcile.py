@@ -327,14 +327,19 @@ def show_fact(review_path: str, raw_fact: str) -> str:
             definitions = dict(db.execute("SELECT database_name, list(sql ORDER BY table_name) FROM duckdb_tables() GROUP BY 1").fetchall())
             require(definitions["memory"] == definitions["review"] and not any(db.execute(f"SELECT 1 FROM {c} WHERE database_name='review'").fetchall() for c in ("duckdb_views()", "duckdb_functions()")))
             meta = {k: json.loads(v) for k, v in db.execute("SELECT * FROM review.main.meta").fetchall()}
-            contract, summary, versions = meta["contract"], meta["summary"], meta["versions"]
+            contract, summary, versions, original_sql = meta["contract"], meta["summary"], meta["versions"], meta["sql"]
             scale, unit = contract["scale"], contract["unit"]
             require(all(_j(meta[k]) == _j(v) for k, v in HEADER.items()) and type(scale) is int and 0 <= scale <= 38 and isinstance(unit, str) and (contract["family"] == "sum" or contract["family"] == "count" and scale == 0) and all(re.fullmatch(NAME, contract[k]) for k in ("by", "measure")) and bool(re.fullmatch(rf"{NAME}\.{NAME}", contract["fact"])))
             require(type(versions) is list and len(versions) == 3 and all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", v) for v in versions) and all(type(summary[k]) is int for k in ("gross", "net", "changed_facts")) and summary["gross"] >= abs(summary["net"]) and summary["changed_facts"] >= 0 and valid_pairs(summary["groups"]))
-            require(bool(meta["fingerprints"]) and all(type(n) is int and n >= 0 and re.fullmatch("[0-9a-f]{64}", h) for n, h in meta["fingerprints"].values()) and all(type(meta["sql"][s]) is str and meta["sql"][s].strip() for s in ("old", "new")) and type(meta["offsets"]) is list and type(meta["ties"]) is list)
+            require(bool(meta["fingerprints"]) and all(type(n) is int and n >= 0 and re.fullmatch("[0-9a-f]{64}", h) for n, h in meta["fingerprints"].values()) and all(type(original_sql[s]) is str and original_sql[s].strip() for s in ("old", "new")) and type(meta["offsets"]) is list and type(meta["ties"]) is list)
             sources, by_side = dict[str, str](), {"old": list[Source](), "new": list[Source]()}
             for side, sid, *s, text in db.execute("SELECT * FROM review.main.sources ORDER BY side, source_id").fetchall():
-                require(sid == len(by_side[side]) and type(s[0]) is str and all(type(x) is int and x >= 0 for x in s[1:]) and type(text) is str and bool(text.strip()) and len(text) == s[2] - s[1] and (ref := span_ref(src := Source(side, *s))) not in sources)
+                require(sid == len(by_side[side]) and type(s[0]) is str and all(type(x) is int and x >= 0 for x in s[1:]) and type(text) is str and bool(text.strip()))
+                src = Source(side, *s)
+                original = original_sql[side]
+                require(0 <= src.start < src.end <= len(original) and text == original[src.start:src.end])
+                ref = span_ref(src)
+                require(ref not in sources)
                 sources[ref] = text
                 by_side[side].append(src)
             bindings: dict[str, tuple[list[str], list[str], Query | None]] = {}
