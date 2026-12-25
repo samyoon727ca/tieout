@@ -29,12 +29,15 @@ def reconstruct(case, old, new, *files):
 
 def cli(case, summary, limit=None, overflow=False, extra=()):
     flags = [] if limit is None else ["--evidence-budget", str(limit)]
-    run = case.cli(*flags, *extra, raw=True)
-    assert run.returncode == (5 if overflow else 4) and not run.stderr and not case.out.exists()
+    run = case.cli(*flags, *extra, out="review.duckdb" if overflow else None, raw=True)
+    expected = 5 if overflow else (0 if summary.identical else 1)
+    assert run.returncode == expected and not run.stderr and not case.out.exists(), (run.stdout, run.stderr)
     assert (format_summary(summary) + "\n").encode() in run.stdout
-    assert run.stdout.endswith(OVERFLOW if overflow else PASSED), run.stdout
-    assert b"Unexplained" not in run.stdout and b"cohort" not in run.stdout.lower()
-    return run.stdout.removesuffix(OVERFLOW if overflow else PASSED)
+    if overflow:
+        assert run.stdout.endswith(OVERFLOW) and b"Unexplained" not in run.stdout and b"cohort" not in run.stdout.lower()
+        return run.stdout.removesuffix(OVERFLOW)
+    assert PASSED in run.stdout and b"Unexplained 0" in run.stdout
+    return run.stdout.split(b"Unexplained ")[0] + b"Metadata " + run.stdout.split(b"Metadata ")[1]
 
 
 def test_v03_cancelled_loss_and_duplication(case):

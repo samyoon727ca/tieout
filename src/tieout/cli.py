@@ -4,11 +4,12 @@ import sys
 
 import duckdb
 
+from .core import reconcile as rec
 from .core.frontend import INTEGER, Query
 from .core.phase1 import Phase1Error, Phase1Summary, format_summary, run_phase1
 from .core.preflight import audit, prepare
 from .core.replay import ReplayError, run_phase2
-from .core.snapshot import NAME, VERSIONS, Fence, snapshot
+from .core.snapshot import NAME, VERSIONS, Fence, local, snapshot
 
 
 def main() -> int:
@@ -19,8 +20,15 @@ def main() -> int:
     parser.add_argument("--evidence-budget", type=int, default=5_000_000)
     parser.add_argument("--threads", type=int)
     parser.add_argument("--parquet", action="append", default=[])
-    args = parser.parse_args()
     try:
+        if sys.argv[1:2] == ["show"]:
+            show = argparse.ArgumentParser(prog="tieout show", allow_abbrev=False, epilog="To compare a SQL file named show, use ./show.")
+            show.add_argument("review")
+            show.add_argument("--fact", required=True)
+            args = show.parse_args(sys.argv[2:])
+            print(rec.show_fact(args.review, args.fact))
+            return 0
+        args = parser.parse_args()
         if not re.fullmatch(rf"{NAME}\.{NAME}", args.fact) or args.evidence_budget < 0 or not args.measure or args.by.lower() == args.measure.lower():
             raise ValueError("CONTRACT")
         with snapshot(args) as snap:
@@ -42,12 +50,16 @@ def main() -> int:
                 return 4
             summary: Phase1Summary | None = None
             failure = None
+            result = None
             if not any(t.harmful and t.affected for t in ties):
                 summary = run_phase1(old, left, new, right)
                 try:
-                    run_phase2(old, left, new, right, summary, args.evidence_budget)
+                    evidence = run_phase2(old, left, new, right, summary, args.evidence_budget)
+                    result = rec.reconcile(summary, evidence, args.unit or "")
                 except ReplayError as error:
                     failure = error
+        if result is not None and summary is not None and args.out is not None:
+            rec.write_artifact(local(args.out, True), old, new, summary, result, ties, fingerprints, args)
         for tie in ties:
             if tie.harmful:
                 print(tie.diagnostic())
@@ -57,13 +69,14 @@ def main() -> int:
             if not tie.harmful:
                 print(tie.diagnostic())
         print(format_summary(summary, args.unit or ""))
+        if result is not None:
+            print(rec.format_reconciliation(summary, result, args.unit or ""))
         print("Metadata", VERSIONS, fingerprints)
         if failure:
             print(failure)
             return failure.exit_code
-        print("Check B: passed\nCheck C: passed")
-        return 4
-    except Phase1Error as error:
+        return 0 if summary.identical else 1
+    except (Phase1Error, rec.ReconcileError) as error:
         print(error, file=sys.stderr)
         return 4
     except (ValueError, OSError, duckdb.Error) as error:

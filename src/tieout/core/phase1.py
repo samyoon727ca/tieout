@@ -311,13 +311,13 @@ def run_phase1(old: Query, old_lookups: list[Lookup], new: Query, new_lookups: l
 def format_summary(summary: Phase1Summary, unit: str = "") -> str:
     status = "identical" if summary.identical else "changes detected"
     lines = [
-        f"Phase 1 summary (intermediate; reconciliation pending): {status}",
+        f"Phase 1 summary: {status}",
         "Check A: passed",
+        *(f"Group {'NULL' if g is None else repr(g)} {format_amount(d, summary.scale, unit, signed=True)}"
+          for g, d in summary.group_deltas.items()),
         f"Net {format_amount(summary.net, summary.scale, unit)}",
         f"Gross {format_amount(summary.gross, summary.scale, unit)}",
         f"Changed facts {len(summary.changed_facts)}",
         f"Structural-only facts {len(summary.structural_only_facts)}",
-        *(f"Group {'NULL' if g is None else repr(g)} {format_amount(d, summary.scale, unit, signed=True)}"
-          for g, d in summary.group_deltas.items()),
     ]
     return "\n".join(lines)
