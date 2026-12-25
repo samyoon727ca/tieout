@@ -165,10 +165,14 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     assert case.cli(out="cnt.duckdb").returncode == 1
     assert (sh := case.show(2**127 - 1, review="cnt.duckdb")).returncode == 0 and "count_star" in sh.stdout and "membership=" in sh.stdout and "dropped=True" in sh.stdout
     invalid(case, 2**127 - 1, "UPDATE evidence SET payload_json=replace(payload_json, 'membership', 'missing')", review="cnt.duckdb")
+    # Append statements after all recorded spans to keep the source slices intact.
+    stored_sql = {"old": old + "; INSTALL httpfs; CREATE TABLE pwned(x INT)", "new": new + "; DROP TABLE meta"}
     with connect(str(case.out)) as db:
-        db.execute("UPDATE meta SET value = ? WHERE key = 'sql'", [json.dumps({"old": "INSTALL httpfs; CREATE TABLE pwned(x INT)", "new": "DROP TABLE meta"})])
+        db.execute("UPDATE meta SET value = ? WHERE key = 'sql'", [json.dumps(stored_sql)])
     sentinel = case.out.read_bytes()
-    assert case.show(10482).returncode == 0 and case.out.read_bytes() == sentinel and case.cli(out="review.duckdb").returncode == 2 and case.out.read_bytes() == sentinel
+    show = case.show(10482)
+    assert show.returncode == 0 and show.stdout == s1.stdout and not show.stderr and case.out.read_bytes() == sentinel
+    assert case.cli(out="review.duckdb").returncode == 2 and case.out.read_bytes() == sentinel
     rec, missing = core.reconcile(summ, ev), case.root / "missing.duckdb"
     for bad in (rec._replace(partitions=tuple(map(lose_opposing_winner, rec.partitions))), rec._replace(partitions=()), rec._replace(partitions=rec.partitions[:1]), rec._replace(partitions=tuple(p[:1] for p in rec.partitions)), rec._replace(partitions=tuple(reversed(rec.partitions)))):
         reject_publish(case, ev, summ, bad, missing)
@@ -208,6 +212,39 @@ def test_malformed_artifacts_rejected(case):
     for sql in mutations:
         case.out.write_bytes(good)
         invalid(case, 20, sql)
+
+@pytest.mark.parametrize("edit", [
+    pytest.param("text=replace(text, 'id=10', 'id=20')", id="opposite-side-predicate"),
+    pytest.param("start_offset=start_offset+1000, end_offset=end_offset+1000", id="out-of-bounds"),
+])
+def test_inconsistent_source_slices_rejected(case, edit):
+    old = SIMPLE.replace("group by", "where id=20 group by")
+    new = SIMPLE.replace("group by", "where id=10 group by")
+    case.queries(old, new)
+    changed(case, "review.duckdb")
+    invalid(case, 20, f"UPDATE sources SET {edit} WHERE side='new' AND kind='predicate'")
+
+@pytest.mark.parametrize("mutation", [
+    pytest.param("""
+        UPDATE sources AS target
+        SET start_offset=replacement.start_offset, end_offset=replacement.end_offset, text=replacement.text
+        FROM sources AS replacement
+        WHERE target.side='new' AND target.kind='predicate' AND target.text='id=10'
+          AND replacement.side=target.side AND replacement.kind='predicate' AND replacement.text='amount>0'
+    """, id="same-side-predicate-swap"),
+    pytest.param("""
+        UPDATE sources SET line=9999, col=9999, end_line=9999, end_col=9999
+        WHERE side='new' AND kind='projection' AND text='region'
+    """, id="out-of-range-coordinates"),
+])
+def test_inconsistent_source_coordinates_rejected(case, mutation):
+    case.execute("UPDATE orders SET amount=5 WHERE id=20")
+    new = SIMPLE.replace("group by", "\nwhere id=10\n  and amount>0\ngroup by")
+    case.queries(SIMPLE, new)
+    changed(case, "review.duckdb")
+    show = case.show(20)
+    assert show.returncode == 0 and "Casualty: predicate new:2:7-2:12 'id=10'" in show.stdout
+    invalid(case, 20, mutation)
 
 def test_corrupted_joins_units_and_side_sources(case):
     def check_bad(s, ev, rec, raw, fid, side, bad_events, queries=None):
