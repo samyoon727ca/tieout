@@ -330,7 +330,8 @@ def show_fact(review_path: str, raw_fact: str) -> str:
             contract, summary, versions, original_sql = meta["contract"], meta["summary"], meta["versions"], meta["sql"]
             scale, unit = contract["scale"], contract["unit"]
             require(all(_j(meta[k]) == _j(v) for k, v in HEADER.items()) and type(scale) is int and 0 <= scale <= 38 and isinstance(unit, str) and (contract["family"] == "sum" or contract["family"] == "count" and scale == 0) and all(re.fullmatch(NAME, contract[k]) for k in ("by", "measure")) and bool(re.fullmatch(rf"{NAME}\.{NAME}", contract["fact"])))
-            require(type(versions) is list and len(versions) == 3 and all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", v) for v in versions) and all(type(summary[k]) is int for k in ("gross", "net", "changed_facts")) and summary["gross"] >= abs(summary["net"]) and summary["changed_facts"] >= 0 and valid_pairs(summary["groups"]))
+            require(type(versions) is list and len(versions) == 3 and all(re.fullmatch(r"[0-9]+\.[0-9][A-Za-z0-9._+-]*", v) for v in versions))
+            require(all(type(summary[k]) is int for k in ("gross", "net", "changed_facts")) and summary["gross"] >= abs(summary["net"]) and summary["changed_facts"] >= 0 and valid_pairs(summary["groups"]))
             require(bool(meta["fingerprints"]) and all(type(n) is int and n >= 0 and re.fullmatch("[0-9a-f]{64}", h) for n, h in meta["fingerprints"].values()) and all(type(original_sql[s]) is str and original_sql[s].strip() for s in ("old", "new")) and type(meta["offsets"]) is list and type(meta["ties"]) is list)
             sources, by_side = dict[str, str](), {"old": list[Source](), "new": list[Source]()}
             for side, sid, *s, text in db.execute("SELECT * FROM review.main.sources ORDER BY side, source_id").fetchall():
