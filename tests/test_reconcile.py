@@ -28,6 +28,8 @@ def compare_threads(case, *extra):
 def changed(case, out=None):
     run = case.cli("--unit", "$", out=out)
     assert run.returncode == 1 and not run.stderr, (run.stdout, run.stderr)
+    if out is not None:
+        assert (case.root / out).is_file()
     return run.stdout
 def invalid(case, fact, sql, params=None, review="review.duckdb"):
     with connect(str(case.root / review)) as db:
@@ -45,7 +47,7 @@ def test_v07_billing_shipping_role_swap_identical_witnesses(case):
     tpl = "select {0}.label as region, sum(o.amount) as revenue from orders o left join addresses bill on o.{1}_id=bill.aid left join addresses ship on o.{2}_id=ship.aid group by {0}.label"
     case.queries(tpl.format("bill", "bill", "ship"), tpl.format("ship", "bill", "ship"))
     assert "Net $0.00\nGross $200.00\nChanged facts 2\nStructural-only facts 0\nUnexplained $0.00 (0 facts)\n" in (report := changed(case, case.out)) and case.out.exists()
-    assert "Cohort 1: gross $200.00 facts=2 shape=transfer_1_to_1(-,+) transfer 'East' -> 'West'" in report and "ORIGIN_CHANGE(group," in report and "WITNESS_DIFF" not in report
+    assert "Cohort 1: gross $200.00 facts=2 shape=transfer_1_to_1 transfer 'East' -> 'West'" in report and "ORIGIN_CHANGE(group," in report and "WITNESS_DIFF" not in report
     assert (shown := case.show(10)).returncode == 0 and not shown.stderr and all(text in shown.stdout for text in ("Side old:", "Side new:", "'bill.label'", "'ship.label'", "('addresses', 0)", "('addresses', 1)"))
     assert all(s not in shown.stdout and s not in str(dump_artifact(case.out)) for s in ("personal_note", "top-secret"))
     case.execute("update orders set ship_id=NULL where id=20")
@@ -84,10 +86,13 @@ def test_v17_thousand_facts_single_cohort(case):
     r17, parts = core.reconcile(s17, e17), MagicMock()
     parts.__getitem__.side_effect = r17.partitions.__getitem__
     core.check_coverage(s17, r17.facts, parts, (e17.old.query, e17.new.query))
-    assert parts.__getitem__.call_count == len(r17.partitions) == 2 and case.cli(out=case.out).returncode == 1
+    assert parts.__getitem__.call_count == len(r17.partitions) == 2
+    assert "facts=1050" in changed(case, case.out)
     tables = dump_artifact(case.out)
     assert len(tables["partitions"]) == 2 and len(tables["evidence"]) == 1050 and all(e.count('"Competitor"') == 255 and e.count('"Filtered"') == 1 for _, e in tables["partitions"])
-    assert all(data.count('["addresses",') == 4 for _, data in tables["evidence"]) and case.show(1000).stdout.count("Competitor:") == 510
+    assert all(data.count('["addresses",') == 4 for _, data in tables["evidence"])
+    shown = case.show(1000)
+    assert shown.returncode == 0 and not shown.stderr and shown.stdout.count("Competitor:") == 510
     invalid(case, 1000, "UPDATE partitions SET events_json=? WHERE partition_id=0", [[json.dumps([e for i, e in enumerate(json.loads(tables["partitions"][0][1])) if i != 1])]])
     invalid(case, 1000, "DELETE FROM partitions")
 
@@ -141,9 +146,11 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     case.execute("""create or replace table orders(id hugeint, customer int, region varchar, amount decimal(12,2), status varchar); insert into orders values (10482, 1, 'East', 612.00, 'ok'), (20, 2, 'North', 50.00, NULL), (40, 4, 'West', 612.00, 'ok'), (50, 5, 'North', 50.00, 'ok'), ('170141183460469231731687303715884105727', 3, 'South', 10.00, 'ok');
         create or replace table addresses(aid int, customer int, label varchar, created int, updated int, active boolean, personal_note varchar, "address id" int, uid uuid, primary key(aid, "address id", uid));
         insert into addresses select *, aid, lpad(aid::varchar,32,'0')::uuid from (values (88, 1, 'East', 3, 1, true, 'secret-note'), (91, 1, 'West', 1, 3, true, 'secret-note'), (90, 1, 'Mid', 2, 2, true, 'secret-note'), (99, 1, 'Bad', 9, 9, false, 'secret-note'), (60, 4, 'West', 2, 1, true, 'secret-note'), (61, 4, 'East', 1, 2, true, 'secret-note'), (62, 2, 'North', 1, 1, true, 'secret-note'), (63, 5, 'North', 1, 1, true, 'secret-note'), (77, 3, 'South', 1, 1, true, 'secret-note'), (78, 3, 'South', 1, 1, true, 'secret-note')) t(aid,customer,label,created,updated,active,note);
+        alter table addresses add eligible boolean default true;
+        update addresses set eligible=false where aid=60;
         create table copies as select * from (values (5), (5)) t(customer)""")
     old = "with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by created desc)=1) select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer group by a.label"
-    new = old.replace("created", "updated").replace("group by", "left join copies c on o.customer=c.customer where o.status = 'ok' group by")
+    new = old.replace("created", "updated").replace("active=true", "active=true and eligible=true").replace("group by", "left join copies c on o.customer=c.customer where o.status = 'ok' group by")
     summ, ev = reconstruct(case, old, new)
     status, report, err, tables = compare_threads(case, "--unit", "$")
     assert status == 1 and not err and len(tables["cohort"]) == report.count(b"\nCohort ") == 4 and json.loads(dict(tables["meta"])["offsets"]) == [[1, 2], [3, 4]] and report.count(b"Offset:") == 2
@@ -153,6 +160,13 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     assert all(x in s1.stdout for x in ("'address id': 88", "'address id': 91", "00000000-0000-0000-0000-000000000088", "00000000-0000-0000-0000-000000000091"))
     assert all(secret not in s1.stdout and secret not in str(tables["partitions"]) and secret not in str(tables["evidence"]) for secret in ("personal_note", "secret-note"))
     assert (s2 := case.show(20)).returncode == 0 and "Casualty:" in s2.stdout and "truth='NULL'" in s2.stdout and "base_null:orders.status" in s2.stdout and "dropped=True" in s2.stdout
+    with connect(str(case.out)) as db:
+        db.execute("""UPDATE cohort SET movement_shape='transfer_1_to_1(-,+)',
+                    signature=replace(signature,'transfer_1_to_1','transfer_1_to_1(-,+)')
+                    WHERE cohort_id=(SELECT cohort_id FROM fact_delta WHERE fact_id=10482)""")
+    legacy = case.show(10482)
+    assert legacy.returncode == 0 and not legacy.stderr
+    assert legacy.stdout == s1.stdout.replace("shape=transfer_1_to_1\n", "shape=transfer_1_to_1(-,+)\n", 1)
     def lose_opposing_winner(p):
         return [e for e in p if "join old:" not in p[0][1] or e[2].get("rank") != 3]
     for edit in (lose_opposing_winner, lambda p: [p[0]], lambda p: [e for e in p if e[0] != "Competitor"], lambda p: [e for e in p if e[0] != "Competitor" or e[2]["rank"] > 1], lambda p: [e for e in p if e[0] != "Competitor" or e[2]["rank"] == 1], lambda p: [[p[0][0], p[0][1], dict(p[0][2], winner_class=[])]], lambda p: [p[0], *(["Competitor", p[0][1], e[2]] if e[0] == "Competitor" else e for e in p[1:])]):

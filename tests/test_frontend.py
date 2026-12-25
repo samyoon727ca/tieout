@@ -4,7 +4,7 @@ import sqlglot
 from conftest import SIMPLE
 
 from tieout.core.frontend import Column, Query
-from tieout.core.snapshot import snapshot
+from tieout.core.snapshot import connect, snapshot
 
 AREA = "select o.region as area, sum(o.amount) as revenue from orders o group by area"
 DEDUPE = """-- SQL source, including original capitalization
@@ -125,6 +125,8 @@ group by d.b"""
 
 def test_v15_original_slices(case):
     sql = DEDUPE.replace("\n", "\r\n")
+    case.execute("update addresses set label=NULL where priority=1")
+    case.queries(sql, sql)
     with snapshot(case.args()) as snap:
         query = Query(sql, "old", snap, case.args())
         assert isinstance(query.tree, sqlglot.exp.Select)
@@ -152,6 +154,14 @@ def test_v15_original_slices(case):
                                           (Column("a", "priority", "INTEGER"), "asc", "last")]
         refs = [sql[s.start:s.end] for s, c in query.refs.items() if c.alias == "d"]
         assert refs == ["d.customer", "d.label", "d.price", "d.label"]
+        expected = [(*s[1:], sql[s.start:s.end]) for s in query.sources]
+    run = case.cli(out=case.out)
+    assert run.returncode == 0 and not run.stderr and run.stdout.startswith("Phase 1 summary: identical\n")
+    assert case.out.exists()
+    with connect(str(case.out), read_only=True) as db:
+        for side in ("old", "new"):
+            assert db.execute("SELECT * EXCLUDE (side, source_id) FROM sources WHERE side=? ORDER BY source_id",
+                              [side]).fetchall() == expected
 
 @pytest.mark.parametrize("sql,measure", [
     (DEDUPE.replace("e.label IS NOT NULL", "e.label IS NOT NULL AND e.priority = 1"), "revenue"),

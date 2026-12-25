@@ -30,8 +30,14 @@ def test_v16_reorder(case):
     count, digest = first = capture()
     assert first == capture()
     assert count == 2 and len(bytes.fromhex(digest)) == 32
+    before = case.cli()
+    assert before.returncode == 0 and not before.stderr and digest in before.stdout
     case.execute("create or replace table orders as select * from orders order by id desc")
-    assert capture() != first
+    assert (reordered := capture()) != first
+    original = case.db.read_bytes()
+    after = case.cli()
+    assert after.returncode == 0 and not after.stderr and reordered[1] in after.stdout
+    assert before.stdout.replace(digest, reordered[1]) == after.stdout and case.db.read_bytes() == original
     case.execute("create or replace table orders as select * from orders order by id")
     assert capture() == first
     case.execute("alter table orders alter column quantity type bigint")
@@ -88,10 +94,13 @@ def test_v19_parquet(case):
         assert snap.db.execute(f"select id, {table.identity} from {table.sql} order by 2").fetchall() == [(20, 0), (10, 1)]
         assert table.fingerprint(snap.db)[0] == 2
     sql = SIMPLE.replace("orders", "sales")
-    case.queries(sql, sql)
+    case.queries(sql, sql.replace("group by", "where id <> 10 group by"))
     run = case.cli("--parquet", registration, fact="sales.id", out="review.duckdb")
-    assert run.returncode == 0 and run.stderr == "" and "'sales': (2," in run.stdout
+    assert run.returncode == 1 and run.stderr == "" and "'sales': (2," in run.stdout and "Changed facts 1\n" in run.stdout
     assert path.read_bytes() == original and case.out.exists()
+    shown = case.show(10)
+    assert shown.returncode == 0 and not shown.stderr and shown.stdout.startswith("Fact 10:")
+    assert f"physical_identity={('sales', path.name, 1)!r}" in shown.stdout
 
 @pytest.mark.parametrize("bad", ["s3://bucket/input", "https://example.invalid/x", "file:///tmp/x",
                                  "//host/share", "*.parquet", "files[1]", "orders?.db"])

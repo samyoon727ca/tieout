@@ -1,5 +1,6 @@
 """Checked Phase 2 using real snapshots and the installed CLI."""
 from decimal import Decimal
+from time import perf_counter
 
 import pytest
 from conftest import SIMPLE
@@ -90,6 +91,13 @@ def test_v04_renamed_dedupe_competitors_and_harmless_class(case):
         assert sql[amount.expression.start:amount.expression.end] == "sum(o.amount)"
     assert len(e.bases["addresses"]) == 4
     assert list(e.bases["addresses"][3].filters.values()) == [None, None]
+    run = case.cli(out=case.out)
+    assert run.returncode == 1 and not run.stderr and "Check A: passed" in run.stdout and case.out.exists()
+    shown = case.show(10)
+    assert shown.returncode == 0 and not shown.stderr
+    assert "join original bill on" in shown.stdout and "join revised ship on" in shown.stdout
+    assert shown.stdout.count("physical_identity=('addresses', 0) rank=1") == 1
+    assert shown.stdout.count("physical_identity=('addresses', 1) rank=1") == 1
     old_dim, new_dim = e.old.stages[0].operation, e.new.stages[0].operation
     assert old_dim.partitions[1][-1] is new_dim.partitions[1][0]
     del old_dim.winners[1]
@@ -109,6 +117,14 @@ def test_v11_extension_vs_stored_null_and_partial_death(case):
     stored = join.rows[1].bindings["a"]
     assert stored.identity == ("addresses", 1) and stored.values["label"] is None
     assert join.rows[2].bindings["a"] == join.source and e.new.terminal[0].row.fact == 10
+    run = case.cli(out=case.out)
+    assert run.returncode == 1 and not run.stderr and "copy_pruned_filter, NULL, base_null:addresses.label" in run.stdout
+    assert "fact_drop_filter, NULL, left_null_ext:" in run.stdout and case.out.exists()
+    for fid, fate, origin in ((10, "copy_pruned_filter", "base_null:addresses.label"),
+                              (20, "fact_drop_filter", "left_null_ext:")):
+        shown = case.show(fid)
+        assert shown.returncode == 0 and not shown.stderr and shown.stdout.startswith(f"Fact {fid}:")
+        assert f"fatal='{fate}' null_origin='{origin}" in shown.stdout
 
 
 @pytest.mark.parametrize("corruption", ["kept", "rejected", "rejected_id"])
@@ -126,6 +142,13 @@ def test_v20_fact_scoped_matches_shared_candidate_and_filter(case, corruption):
     assert test.deaths == {r.id for r in join.rows}
     # 5 physical rows, 1 CTE casualty, 6 roots, 3 old terminals, 3 join children+edges, 3 predicate casualties.
     assert e.retained == 24 and cli(case, s, 24) == cli(case, s, 23, True)
+    run = case.cli(out=case.out)
+    assert run.returncode == 1 and not run.stderr and "Changed facts 3\n" in run.stdout and case.out.exists()
+    for fid, matches in ((10, 1), (20, 0), (30, 1)):
+        shown = case.show(fid)
+        assert shown.returncode == 0 and not shown.stderr
+        assert f"matches={matches} " in shown.stdout
+        assert ("physical_identity=('addresses', 0)" in shown.stdout) == bool(matches)
     if corruption == "rejected_id":
         rejected.identity = kept.identity
         assert join.matched(e.new.roots[0], rejected) is True
@@ -281,24 +304,39 @@ def test_check_c_rejects_duplicate_stage_identity_with_distinct_witnesses(case, 
     assert_only_c_fails(e.new, s.new_contributions, s)
 
 
-def test_shared_physical_slice_and_stage_counts(case):
+def test_million_order_snapshot_and_restricted_evidence(case, record_property):
+    started = perf_counter()
     case.execute("""
-        create or replace table orders as select i id, i customer, 1 amount from range(1000) t(i);
+        create or replace table orders as
+        select i id, if(i < 100, i, 100 + i % 900) customer, 1 amount from range(1000000) t(i);
         create or replace table addresses as
-        select id customer, n priority, if(id<100 and n=2, 'West', 'East') as label
-        from orders cross join range(1,3) t(n);
-        create table copies as select id k from orders cross join range(2)
+        select k customer, n priority, if(k<100 and n=2, 'West', 'East') as label
+        from range(1000) keys(k) cross join range(1,3) t(n) order by k, n;
+        create table copies as select k from range(1000) keys(k) cross join range(2) order by k
     """)
     sql = """with d as (select * from addresses qualify row_number() over
         (partition by customer order by priority {})=1)
         select d.label as region, sum(o.amount) as revenue from orders o
-        join copies c on c.k=o.id join d on o.customer=d.customer group by d.label"""
+        join copies c on c.k=o.customer join d on o.customer=d.customer group by d.label"""
     s, e = reconstruct(case, sql.format("asc"), sql.format("desc"))
-    assert len(s.old_contributions) == len(s.new_contributions) == 1000
-    assert s.changed_facts == set(range(100))
-    assert {k: len(v) for k, v in e.bases.items()} == {"orders": 100, "addresses": 200, "copies": 200}
-    assert e.old.stage_counts == e.new.stage_counts == [100, 200, 200]
-    assert e.retained == 2700 and cli(case, s, 2700) == cli(case, s, 2699, True)
+    elapsed = perf_counter() - started
+    record_property("million_order_seconds", elapsed)
+    print(f"Million-order verification ran in {elapsed:.2f} seconds")
+    assert len(s.old_contributions) == len(s.new_contributions) == 1_000_000
+    assert s.old_outputs == {"East": 2_000_000}
+    assert s.new_outputs == {"East": 1_999_800, "West": 200}
+    assert s.changed_facts == set(range(100)) and s.gross == 200 and s.net == 0
+    assert [b.values["id"] for b in e.bases["orders"]] == list(range(100))
+    assert [(b.values["customer"], b.values["priority"]) for b in e.bases["addresses"]] == [
+        (k, rank) for k in range(100) for rank in (1, 2)
+    ]
+    assert [b.values["k"] for b in e.bases["copies"]] == [k for k in range(100) for _ in range(2)]
+    for trace in (e.old, e.new):
+        assert trace.stage_counts == [100, 200, 200] and len(trace.terminal) == 200
+        ordinary, deduped = (stage.operation for stage in trace.stages)
+        assert set(ordinary.partitions) == set(deduped.partitions) == set(range(100))
+        assert all(len(rows) == 2 for dim in (ordinary, deduped) for rows in dim.partitions.values())
+    assert e.retained == 2700 <= 32 * len(s.changed_facts)
 
 
 def test_role_specific_keys_and_predicates(case):
