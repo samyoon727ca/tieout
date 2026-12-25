@@ -13,7 +13,7 @@ from typing import Any, NamedTuple
 
 import duckdb
 
-from .frontend import Query, Source
+from .frontend import Query, Source, source_location
 from .phase1 import ABSENT, Phase1Summary, State, format_amount, to_units
 from .preflight import Identity, Tie
 from .replay import Base, Dimension, Evidence, Test, Trace, check_c
@@ -338,6 +338,8 @@ def show_fact(review_path: str, raw_fact: str) -> str:
                 src = Source(side, *s)
                 original = original_sql[side]
                 require(0 <= src.start < src.end <= len(original) and text == original[src.start:src.end])
+                require((src.line, src.column) == source_location(original, src.start)
+                        and (src.end_line, src.end_column) == source_location(original, src.end))
                 ref = span_ref(src)
                 require(ref not in sources)
                 sources[ref] = text

@@ -224,6 +224,28 @@ def test_inconsistent_source_slices_rejected(case, edit):
     changed(case, "review.duckdb")
     invalid(case, 20, f"UPDATE sources SET {edit} WHERE side='new' AND kind='predicate'")
 
+@pytest.mark.parametrize("mutation", [
+    pytest.param("""
+        UPDATE sources AS target
+        SET start_offset=replacement.start_offset, end_offset=replacement.end_offset, text=replacement.text
+        FROM sources AS replacement
+        WHERE target.side='new' AND target.kind='predicate' AND target.text='id=10'
+          AND replacement.side=target.side AND replacement.kind='predicate' AND replacement.text='amount>0'
+    """, id="same-side-predicate-swap"),
+    pytest.param("""
+        UPDATE sources SET line=9999, col=9999, end_line=9999, end_col=9999
+        WHERE side='new' AND kind='projection' AND text='region'
+    """, id="out-of-range-coordinates"),
+])
+def test_inconsistent_source_coordinates_rejected(case, mutation):
+    case.execute("UPDATE orders SET amount=5 WHERE id=20")
+    new = SIMPLE.replace("group by", "\nwhere id=10\n  and amount>0\ngroup by")
+    case.queries(SIMPLE, new)
+    changed(case, "review.duckdb")
+    show = case.show(20)
+    assert show.returncode == 0 and "Casualty: predicate new:2:7-2:12 'id=10'" in show.stdout
+    invalid(case, 20, mutation)
+
 def test_corrupted_joins_units_and_side_sources(case):
     def check_bad(s, ev, rec, raw, fid, side, bad_events, queries=None):
         bad_facts = rec.facts | {fid: rec.facts[fid]._replace(payload=rec.facts[fid].payload | {side: bad_events})}
