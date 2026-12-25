@@ -20,7 +20,11 @@ def test_generated_conservation_and_determinism(case):
         status, report, err, tables = compare_threads(case)
         seen[status] += 1
         if old is None or new is None:
-            assert status in (3, 6) and tables is None and (status != 3 or (b"Active harmful tie" in report and not err))
+            assert status in (3, 6) and tables is None
+            if status == 3:
+                assert b"Active harmful tie" in report and not err and b"Phase 1 summary" not in report
+            else:
+                assert not report and err.endswith(b" MANY_VALUED_LOOKUP\n")
             return
         _, same, changed, structural, gross, _, _, total = fixtures.eval_ledger(*old, *new)
         assert status == int(not same) and not err and b"Unexplained 0" in report

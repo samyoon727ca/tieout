@@ -66,7 +66,9 @@ def movement_gross(delta: dict[str | None, int]) -> int:
     return max(sum(d for d in delta.values() if d > 0), -sum(d for d in delta.values() if d < 0))
 def movement_shape(delta: dict[str | None, int]) -> str:
     lo, hi = sum(d < 0 for d in delta.values()), sum(d > 0 for d in delta.values())
-    return "transfer_1_to_1(" + ",".join("-" if d < 0 else "+" for d in delta.values()) + ")" if lo == hi == 1 and len(delta) == 2 and sum(delta.values()) == 0 else (("structural", "gain", "multi_gain"), ("loss", "mixed", "one_to_many"), ("multi_loss", "many_to_one", "mixed"))[min(lo, 2)][min(hi, 2)]
+    if lo == hi == 1 and len(delta) == 2 and sum(delta.values()) == 0:
+        return "transfer_1_to_1"
+    return (("structural", "gain", "multi_gain"), ("loss", "mixed", "one_to_many"), ("multi_loss", "many_to_one", "mixed"))[min(lo, 2)][min(hi, 2)]
 def partition(dim: Dimension, key: Any, filtered: list[Base], cols: set[str]) -> Events:
     d = dim.lookup
     events: Events = [("Partition", span_ref(d.join), {"occurrence": d.key.alias, "key": value(key), "winner_class": dim.winners.get(key, ()), "relation": d.relation})]
@@ -288,7 +290,15 @@ def format_reconciliation(summary: Phase1Summary, rec: Reconciliation, unit: str
     lines = [f"Unexplained {format_amount(0, summary.scale, unit)} (0 facts)", "Check B: passed", "Check C: passed"]
     for i, c in enumerate(rec.cohorts, 1):
         ev = rec.facts[c.members[0]]
-        movement = ("transfer " + " -> ".join(map(fmt_group, sorted(c.vector, key=c.vector.__getitem__))) if ev.movement_shape.startswith("transfer_1_to_1(") and len(c.vector) == 2 and max(c.vector.values()) == c.gross else "vector " + ", ".join(f"{fmt_group(g)} {format_amount(d, summary.scale, unit, signed=True)}" for g, d in c.vector.items()) if c.gross else "structural-only groups=" + ", ".join(map(fmt_group, c.vector)))
+        if ev.movement_shape == "transfer_1_to_1" and len(c.vector) == 2 and max(c.vector.values()) == c.gross:
+            losing, gaining = sorted(c.vector, key=c.vector.__getitem__)
+            movement = f"transfer {fmt_group(losing)} -> {fmt_group(gaining)}"
+        elif c.gross:
+            movement = "vector " + ", ".join(
+                f"{fmt_group(g)} {format_amount(d, summary.scale, unit, signed=True)}" for g, d in c.vector.items()
+            )
+        else:
+            movement = "structural-only groups=" + ", ".join(map(fmt_group, c.vector))
         lines.append(f"Cohort {i}: gross {format_amount(c.gross, summary.scale, unit)} facts={len(c.members)} shape={ev.movement_shape} {movement} | " + "; ".join(f"{k}({', '.join(filter(None, fs))})" for k, *fs in ev.categories))
     lines.extend(f"Offset: Cohort {a} and Cohort {b} have opposite group vectors" for a, b in rec.offsets)
     return "\n".join(lines)
@@ -357,7 +367,12 @@ def show_fact(review_path: str, raw_fact: str) -> str:
                 require(type(fid) is int and fid == (target := int(raw_fact)) and cid >= 1 and payload.keys() == by_side.keys() and all(e[1][2]["form"].startswith(contract["family"] + "_") for e in payload.values()))
                 parts = {pid: json.loads(raw) for pid, raw in db.execute("SELECT * FROM review.main.partitions WHERE partition_id IN (SELECT unnest(?::INT[]))", [[f["partition_id"] for events in payload.values() for k, _, f in events if k == "Lookup"]]).fetchall()}
                 ev = explain(target, payload, scale, parts.__getitem__, {}, contract["fact"].lower().split(".")[0], bindings)
-                require(bool(ev.group_deltas) and states == _j(ev.payload["states"]) and deltas == _j(list(ev.group_deltas.items())) and signature == _j(ev[1:3]) and cshape == ev.movement_shape and any(c[0] in PRIMARY for c in ev.categories))
+                shapes = {ev.movement_shape}
+                if ev.movement_shape == "transfer_1_to_1":
+                    # Earlier reviews encoded signs in group sort order.
+                    signs = ",".join("-" if d < 0 else "+" for d in ev.group_deltas.values())
+                    shapes.add(f"transfer_1_to_1({signs})")
+                require(bool(ev.group_deltas) and states == _j(ev.payload["states"]) and deltas == _j(list(ev.group_deltas.items())) and cshape in shapes and signature == _j((cshape, ev.categories)) and any(c[0] in PRIMARY for c in ev.categories))
                 require(type(cgross) is str and bool(re.fullmatch(r"0|[1-9][0-9]*", cgross)) and type(cfacts) is int and 1 <= cfacts <= summary["changed_facts"] and (cgross == "0") == (cshape == "structural") and valid_pairs(vec) and bool(vec) and movement_gross(dict(vec)) <= int(cgross) and structural is (gross == "0") and gross == str(ev.gross) and int(gross) <= int(cgross) <= summary["gross"] and (cfacts > 1 or (cgross == gross and dict(vec) == ev.group_deltas)))
                 lines = [f"Fact {fid}: cohort={cid} gross={format_amount(int(gross), scale, unit)} shape={cshape}", *(f"Group {fmt_group(g)} {format_amount(d, scale, unit, signed=True)}" for g, d in ev.group_deltas.items())]
                 for i, side in enumerate(("old", "new"), 1):

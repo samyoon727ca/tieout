@@ -29,19 +29,31 @@ def connect(database: str = ":memory:", read_only: bool = False) -> duckdb.DuckD
         raise
 
 def local(name: str, output: bool = False) -> Path:
+    return _local(name, output=output, directory=False)[0]
+
+def local_dir(name: str) -> tuple[Path, bool]:
+    return _local(name, output=True, directory=True)
+
+def _local(name: str, output: bool, directory: bool) -> tuple[Path, bool]:
     invalid = re.compile(r"[:?*\[\]\\\x00]|^//").search
     if not name or invalid(name):
         raise ValueError("LOCAL_PATH")
     path = Path(name)
-    if output and (path.exists() or path.is_symlink()):
-        raise ValueError("OUTPUT_EXISTS")
     try:
-        path = path.resolve(strict=not output)
+        existing_dir = directory and path.is_dir()
+        if output and not existing_dir:
+            path = path.parent.resolve(strict=True) / path.name
+            valid = not invalid(str(path)) and path.parent.is_dir()
+            if valid and (path.exists() or path.is_symlink()):
+                raise ValueError("OUTPUT_EXISTS")
+        else:
+            path = path.resolve(strict=True)
+            valid = not invalid(str(path)) and (path.is_dir() if directory else path.is_file())
     except (OSError, RuntimeError) as error:
         raise ValueError("LOCAL_PATH") from error
-    if invalid(str(path)) or not (path.parent.is_dir() if output else path.is_file()):
+    if not valid:
         raise ValueError("LOCAL_PATH")
-    return path
+    return path, existing_dir
 
 class Table(NamedTuple):
     sql: str

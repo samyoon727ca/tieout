@@ -10,10 +10,13 @@ from .core.phase1 import Phase1Error, Phase1Summary, format_summary, run_phase1
 from .core.preflight import audit, prepare
 from .core.replay import ReplayError, run_phase2
 from .core.snapshot import NAME, VERSIONS, Fence, local, snapshot
+from .example import refactor
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False, epilog="Also available: tieout show REVIEW --fact ID and tieout example refactor DIR."
+    )
     parser.add_argument("sql", nargs=2)
     for flag in ("db", "fact", "measure", "by", "out", "unit"):
         parser.add_argument("--"+flag, required=flag not in ("out", "unit"))
@@ -21,6 +24,12 @@ def main() -> int:
     parser.add_argument("--threads", type=int)
     parser.add_argument("--parquet", action="append", default=[])
     try:
+        if sys.argv[1:2] == ["example"]:
+            example = argparse.ArgumentParser(prog="tieout example", allow_abbrev=False)
+            example.add_argument("name", choices=["refactor"])
+            example.add_argument("directory", metavar="DIR")
+            refactor(example.parse_args(sys.argv[2:]).directory)
+            return 0
         if sys.argv[1:2] == ["show"]:
             show = argparse.ArgumentParser(prog="tieout show", allow_abbrev=False, epilog="To compare a SQL file named show, use ./show.")
             show.add_argument("review")
