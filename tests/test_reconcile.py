@@ -185,6 +185,40 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
         core.write_artifact(missing, ev.old.query, ev.new.query, summ, core.reconcile(summ, ev), [], {}, case.args())
     assert err.value.exit_code == 4 and not missing.exists()
 
+def test_parquet_fact_artifact_roundtrip(case):
+    path = case.root / "orders.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        db.sql("select * from orders order by id desc").write_parquet(str(path))
+    old = SIMPLE.replace("orders", "sales")
+    case.queries(old, old.replace("group by", "where id = 20 group by"))
+    run = case.cli("--parquet", f"sales={path}", fact="sales.id", out=case.out)
+    assert run.returncode == 1 and not run.stderr, (run.stdout, run.stderr)
+
+    identity = ("sales", path.name, 1)
+    [(fact_id, raw)] = dump_artifact(case.out)["evidence"]
+    assert fact_id == 10
+    payload = json.loads(raw)
+    for side in ("old", "new"):
+        assert [fields["physical_identity"] for kind, _, fields in payload[side] if kind == "Fact"] == [list(identity)]
+
+    shown = case.show(10)
+    assert shown.returncode == 0 and not shown.stderr, (shown.stdout, shown.stderr)
+    facts = [line for line in shown.stdout.splitlines() if line.startswith("  Fact:")]
+    assert len(facts) == 2 and all(f"physical_identity={identity!r}" in line for line in facts)
+
+
+def test_show_accepts_version_suffixes(case):
+    case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 20 group by"))
+    changed(case, case.out)
+    versions = ["0.1.0rc1", "1.4.3.post1", "28.0.0.dev0"]
+    with connect(str(case.out)) as db:
+        db.execute("UPDATE meta SET value=? WHERE key='versions'", [json.dumps(versions)])
+
+    shown = case.show(10)
+    assert shown.returncode == 0 and not shown.stderr, (shown.stdout, shown.stderr)
+    assert "Fact 10:" in shown.stdout
+
+
 def test_unsupported_link(case, monkeypatch):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
     assert case.cli(out="good.duckdb").returncode == 1 and case.show(20, review="good.duckdb").returncode == 0
