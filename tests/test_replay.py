@@ -1,10 +1,12 @@
 """Checked Phase 2 using real snapshots and the installed CLI."""
+import sys
 from decimal import Decimal
 from time import perf_counter
 
 import pytest
 from conftest import SIMPLE
 
+from tieout import cli as command
 from tieout.core.frontend import Query
 from tieout.core.phase1 import format_summary, run_phase1
 from tieout.core.preflight import audit, prepare
@@ -281,6 +283,66 @@ def test_check_c_rejects_candidate_from_wrong_relation(case, matched):
     assert e.new.stages[0].matched(e.new.roots[0], candidate) is matched
     candidate.identity = ("orders", candidate.identity[-1])
     assert_only_c_fails(e.new, s.new_contributions, s)
+
+
+@pytest.mark.parametrize("role", ["fact", "dimension"])
+@pytest.mark.parametrize("kind,corruption", [
+    (kind, corruption)
+    for kind in ("duckdb", "parquet")
+    for corruption in ("swapped", "relation", "negative", "true", "false", "non_integer", "list", "empty")
+] + [("parquet", "filename")])
+def test_check_c_rejects_invalid_physical_identity(case, role, kind, corruption, monkeypatch, capsys):
+    old, new = SIMPLE, JOIN.format("")
+    source = "orders" if role == "fact" else "addresses"
+    relation, fact, flags = source, "orders.id", []
+    path = case.root / "source.parquet"
+    if kind == "parquet":
+        order = "id" if role == "fact" else "priority"
+        with connect(str(case.db), read_only=True) as db:
+            db.sql(f"SELECT * FROM {source} ORDER BY {order}").write_parquet(str(path))
+        relation = "parquet_" + source
+        flags = ["--parquet", f"{relation}={path}"]
+        old, new = old.replace(source, relation), new.replace(source, relation)
+        if role == "fact":
+            fact = f"{relation}.id"
+    case.queries(old, new)
+
+    def corrupt_phase2(old, left, new, right, summary, limit):
+        evidence = run_phase2(old, left, new, right, summary, limit)
+        if role == "fact":
+            trace, states = evidence.old, summary.old_contributions
+            witness = trace.roots[0].bindings[trace.query.base]
+        else:
+            trace, states = evidence.new, summary.new_contributions
+            index = 1 if corruption == "true" else 0
+            witness = trace.stages[0].operation.candidates[index]
+        identity = witness.identity
+        row = identity[-1]
+        assert identity == ((relation, path.name, row) if kind == "parquet" else (relation, row))
+        witness.identity = {
+            "swapped": (relation, row) if kind == "parquet" else (relation, path.name, row),
+            "relation": ("other", *identity[1:]),
+            "negative": (*identity[:-1], -1),
+            "true": (*identity[:-1], True),
+            "false": (*identity[:-1], False),
+            "non_integer": (*identity[:-1], float(row)),
+            "list": list(identity),
+            "empty": (),
+            "filename": (relation, str(path), row),
+        }[corruption]
+        assert_only_c_fails(trace, states, summary)
+        return evidence
+
+    monkeypatch.setattr(command, "run_phase2", corrupt_phase2)
+    monkeypatch.setattr(sys, "argv", [
+        "tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", fact,
+        "--by", "region", "--measure", "revenue", "--out", str(case.out), *flags,
+    ])
+    assert command.main() == 4
+    out, err = capsys.readouterr()
+    assert not err and out.endswith("CHECK_C\n")
+    assert "Cohort" not in out and "Check C: passed" not in out
+    assert not case.out.exists()
 
 
 @pytest.mark.parametrize("same_key", [True, False])

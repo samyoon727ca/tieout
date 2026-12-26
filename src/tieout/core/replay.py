@@ -10,7 +10,7 @@ import duckdb
 from .frontend import DECIMAL, INTEGER, Column, Predicate, Query, Source
 from .phase1 import ABSENT, Phase1Summary, State, to_units
 from .preflight import Identity, Lookup
-from .snapshot import NAME, connect
+from .snapshot import NAME, Table, connect
 
 
 class ReplayError(ValueError):
@@ -81,7 +81,7 @@ def retrieve(q: Query, lookups: list[Lookup], changed: frozenset[int], budget: B
         while batch := cur.fetchmany(min(2048, budget.remaining + 1)):
             budget.charge(len(batch))
             for physical, *values in batch:
-                identity: Identity = (name, table.filename, physical) if table.filename else (name, physical)
+                identity: Identity = (name, table.filename, physical) if table.kind == "parquet" else (name, physical)
                 rows.append(Base(identity, dict(zip(cols, values, strict=True))))
                 rows[-1].business = {k: rows[-1].values[k.lower()] for k in business}
     return result
@@ -132,6 +132,14 @@ class Dimension:
 def require(ok: bool) -> None:
     if not ok:
         raise ReplayError("CHECK_C")
+
+
+def valid_identity(identity: object, relation: str, table: Table) -> bool:
+    return (type(identity) is tuple
+            and ((table.kind == "duckdb" and len(identity) == 2)
+                 or (table.kind == "parquet" and len(identity) == 3 and identity[1] == table.filename))
+            and identity[0] == relation
+            and type(identity[-1]) is int and identity[-1] >= 0)
 
 
 def dimension(q: Query, d: Lookup, roots: list["Row"], candidates: list[Base], budget: Budget | None) -> Dimension:
@@ -316,20 +324,24 @@ def check_b(trace: Trace, expected: dict[tuple[int, str | None], State], changed
 
 def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
     q, inputs, stages, terminal = trace
-    require(len({r.id[2] for r in inputs}) == len(inputs) == len(changed))
-    require({r.fact for r in inputs} == changed)
     require([s.source for s in stages] == [*q.joins, *q.filters[""]])
+    fact = q.snap.tables[q.fact]
     for r in inputs:
         require(q.scans.get(r.stage) == (q.fact, q.base) and r.bindings.keys() == {q.base})
         base = r.bindings[q.base]
-        require(isinstance(base, Base) and base.identity[0] == q.fact and base.values[q.fact_key] == r.fact
-                and type(r.fact) is int and r.parent is None)
+        require(isinstance(base, Base) and valid_identity(base.identity, q.fact, fact)
+                and base.values[q.fact_key] == r.fact and type(r.fact) is int and r.parent is None)
+    require(len({r.id[2] for r in inputs}) == len(inputs) == len(changed))
+    require({r.fact for r in inputs} == changed)
     for stage in stages:
         if isinstance(op := stage.operation, Dimension):
             d = op.lookup
             require(d.join == stage.source and q.joins.get(d.join) == (d.kind, d.fact_key, d.key))
-            require(d.qualify == q.qualifies.get(q.names[d.key.alias]))
-            require(all(b.identity[0] == d.relation for b in op.candidates))
+            name = q.names[d.key.alias]
+            relation, _ = q.inputs.get(name, (name, []))
+            require(d.qualify == q.qualifies.get(name) and d.relation == relation)
+            table = q.snap.tables[relation]
+            require(all(valid_identity(b.identity, relation, table) for b in op.candidates))
             require(op == dimension(q, d, trace.roots, op.candidates, None))
             require(len({b.identity for b in op.candidates}) == len(op.candidates))
         else:

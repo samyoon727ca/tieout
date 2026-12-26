@@ -217,6 +217,22 @@ def test_v14_catalog(case, ddl, reason):
     case.queries(SIMPLE, DEDUPE)
     assert case.reject(6) == reason + "\n"
 
+
+@pytest.mark.parametrize("column", ["file_row_number", "FILE_ROW_NUMBER", "rowid", "RowId"])
+@pytest.mark.parametrize("referenced", [True, False])
+def test_cli_rejects_parquet_shadowed_identity(case, column, referenced):
+    path = case.root / "sales.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        query = f'SELECT *, 99 AS "{column}" FROM orders'
+        db.sql(query if referenced else query + " LIMIT 0").write_parquet(str(path))
+    fact = "orders.id"
+    if referenced:
+        sql = SIMPLE.replace("orders", "sales")
+        case.queries(sql, sql)
+        fact = "sales.id"
+    assert case.reject(6, "--parquet", f"sales={path}", fact=fact) == "IDENTITY\n"
+
+
 def test_default_text(case):
     case.execute("alter table orders add note varchar default 'GENERATED ALWAYS AS('")
     assert (run := case.cli()).returncode == 0 and not run.stderr and run.stdout.startswith("Phase 1 summary: identical\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout and not case.out.exists()

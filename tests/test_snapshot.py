@@ -9,7 +9,7 @@ import sqlglot
 from conftest import SIMPLE
 
 import tieout
-from tieout.core.snapshot import VERSIONS, connect, local, snapshot
+from tieout.core.snapshot import VERSIONS, Fence, connect, local, snapshot
 
 
 def test_v16_validation_only(case):
@@ -90,9 +90,11 @@ def test_v19_parquet(case):
     original, registration = path.read_bytes(), f"sales={path}"
     with snapshot(case.args(registration)) as snap:
         table = snap.tables["sales"]
-        assert table.filename == path.name and table.identity == "file_row_number"
+        assert (table.kind, table.filename, table.identity) == ("parquet", path.name, "file_row_number")
+        orders = snap.tables["orders"]
+        assert (orders.kind, orders.filename, orders.identity) == ("duckdb", "", "rowid")
         assert snap.db.execute(f"select id, {table.identity} from {table.sql} order by 2").fetchall() == [(20, 0), (10, 1)]
-        assert table.fingerprint(snap.db)[0] == 2
+        assert table.fingerprint(snap.db) == (2, "a7c33688d983c507644dacb3758aba37dbe424107f8fada1dcc576143a895fd2")
     sql = SIMPLE.replace("orders", "sales")
     case.queries(sql, sql.replace("group by", "where id <> 10 group by"))
     run = case.cli("--parquet", registration, fact="sales.id", out="review.duckdb")
@@ -101,6 +103,27 @@ def test_v19_parquet(case):
     shown = case.show(10)
     assert shown.returncode == 0 and not shown.stderr and shown.stdout.startswith("Fact 10:")
     assert f"physical_identity={('sales', path.name, 1)!r}" in shown.stdout
+
+
+@pytest.mark.parametrize("column", ["file_row_number", "FILE_ROW_NUMBER", "rowid", "RowId"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_snapshot_rejects_parquet_shadowed_identity(case, column, empty):
+    path = case.root / "shadowed.parquet"
+    with connect() as db:
+        db.sql(f'SELECT 99 AS "{column}" LIMIT {0 if empty else 1}').write_parquet(str(path))
+    with pytest.raises(Fence, match="^IDENTITY$"), snapshot(case.args(f"shadowed={path}")):
+        pytest.fail("snapshot opened a Parquet relation with a shadowed identity")
+    assert not case.out.exists()
+
+
+def test_unreadable_parquet(case):
+    path = case.root / "invalid.parquet"
+    path.write_bytes(b"invalid parquet")
+    registration = f"invalid={path}"
+    with pytest.raises(Fence, match="^LOCAL_PARQUET$"), snapshot(case.args(registration)):
+        pytest.fail("snapshot opened an invalid Parquet file")
+    assert case.reject(6, "--parquet", registration) == "LOCAL_PARQUET\n"
+
 
 @pytest.mark.parametrize("bad", ["s3://bucket/input", "https://example.invalid/x", "file:///tmp/x",
                                  "//host/share", "*.parquet", "files[1]", "orders?.db"])
