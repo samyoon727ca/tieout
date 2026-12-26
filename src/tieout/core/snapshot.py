@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import duckdb
 
@@ -60,18 +60,20 @@ class Table(NamedTuple):
     columns: dict[str, str]
     identity: str
     filename: str = ""
+    kind: Literal["duckdb", "parquet"] = "duckdb"
 
     def fingerprint(self, db: duckdb.DuckDBPyConnection) -> tuple[int, str]:
         digest, count = hashlib.sha256(), 0
-        def record(value: object) -> None:
-            data = repr(value).encode()
+        def record(data: bytes) -> None:
             digest.update(len(data).to_bytes(8, "big") + data)
-        record(self)  # ordered column names and DuckDB types apply to every row
+        # Keep the original Table representation as the fingerprint schema record.
+        schema = f"Table(sql={self.sql!r}, columns={self.columns!r}, identity={self.identity!r}, filename={self.filename!r})"
+        record(schema.encode())
         # Binary keys include nested UNION tags. Text retains distinctions normalized by sorting.
         rows = db.execute(f"SELECT {self.identity}, create_sort_key(COLUMNS(*), 'ASC NULLS LAST'), COLUMNS(*)::VARCHAR FROM {self.sql} ORDER BY 1")
         while batch := rows.fetchmany(2048):
             for row in batch:
-                record((self.sql, self.filename, row))
+                record(repr((self.sql, self.filename, row)).encode())
             count += len(batch)
         return count, digest.hexdigest()
 
@@ -101,6 +103,9 @@ def snapshot(args: Namespace) -> Iterator[Snapshot]:
             raise Fence("MACRO")
         for key, file in files.items():
             try:
+                schema = db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(file)]).fetchall()
+                if any(column[0].casefold() in {"file_row_number", "rowid"} for column in schema):
+                    raise Fence("IDENTITY")
                 db.execute(f'CREATE TEMP TABLE "{key}" AS SELECT * FROM read_parquet(?, file_row_number=true)', [str(file)])
             except duckdb.Error as error:
                 raise Fence("LOCAL_PARQUET") from error
@@ -118,9 +123,12 @@ def snapshot(args: Namespace) -> Iterator[Snapshot]:
             definition = (ddl or "").encode()
             if not ddl or any(definition.startswith(b"GENERATED ALWAYS AS(", i) for i, _ in duckdb.tokenize(ddl)):
                 continue
-            if filename := files[name].name if name in files else "":
+            sql = f'"{source}".main."{name}"'
+            if source == "temp":
                 del columns["file_row_number"]
-            tables[name] = Table(f'"{source}".main."{name}"', columns, "file_row_number" if filename else "rowid", filename)
+                tables[name] = Table(sql, columns, "file_row_number", files[name].name, "parquet")
+            else:
+                tables[name] = Table(sql, columns, "rowid")
         yield Snapshot(db, (old, new), tables)
         if stamps() != before:
             raise ValueError("INPUT_CHANGED")
