@@ -137,8 +137,9 @@ def require(ok: bool) -> None:
 def valid_identity(identity: object, relation: str, table: Table) -> bool:
     return (type(identity) is tuple
             and ((table.kind == "duckdb" and len(identity) == 2)
-                 or (table.kind == "parquet" and len(identity) == 3 and identity[1] == table.filename))
-            and identity[0] == relation
+                 or (table.kind == "parquet" and len(identity) == 3
+                     and type(identity[1]) is str and identity[1] == table.filename))
+            and type(identity[0]) is str and identity[0] == relation
             and type(identity[-1]) is int and identity[-1] >= 0)
 
 
@@ -185,6 +186,24 @@ def dimension(q: Query, d: Lookup, roots: list["Row"], candidates: list[Base], b
 
 
 RowID = tuple[int, Source, tuple[Identity | Source, ...]]
+
+
+def valid_row_id(key: object, tables: dict[str, Table]) -> bool:
+    if type(key) is not tuple or len(key) != 3:
+        return False
+    fact, source, witnesses = key
+    if type(fact) is not int or type(source) is not Source or type(witnesses) is not tuple:
+        return False
+    for witness in witnesses:
+        if type(witness) is Source:  # LEFT join null extension
+            continue
+        if type(witness) is not tuple or not witness or type(witness[0]) is not str:
+            return False
+        relation = witness[0]
+        table = tables.get(relation)
+        if table is None or not valid_identity(witness, relation, table):
+            return False
+    return True
 
 
 class Row(NamedTuple):
@@ -325,7 +344,8 @@ def check_b(trace: Trace, expected: dict[tuple[int, str | None], State], changed
 def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
     q, inputs, stages, terminal = trace
     require([s.source for s in stages] == [*q.joins, *q.filters[""]])
-    fact = q.snap.tables[q.fact]
+    tables = q.snap.tables
+    fact = tables[q.fact]
     for r in inputs:
         require(q.scans.get(r.stage) == (q.fact, q.base) and r.bindings.keys() == {q.base})
         base = r.bindings[q.base]
@@ -340,13 +360,18 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
             name = q.names[d.key.alias]
             relation, _ = q.inputs.get(name, (name, []))
             require(d.qualify == q.qualifies.get(name) and d.relation == relation)
-            table = q.snap.tables[relation]
+            table = tables[relation]
             require(all(valid_identity(b.identity, relation, table) for b in op.candidates))
+            require(all(valid_identity(b.identity, relation, table)
+                        for rows in op.partitions.values() for b in rows))
+            require(all(valid_identity(w, relation, table) for winners in op.winners.values() for w in winners))
             require(op == dimension(q, d, trace.roots, op.candidates, None))
             require(len({b.identity for b in op.candidates}) == len(op.candidates))
         else:
             require(stage.source in q.filters[""] and op == predicate(q, q.filters[""][stage.source]))
-        require(len({r.id for r in stage.rows}) == len(stage.rows))
+        # Inspect the recorded keys before lookups or equality can equate False or 0.0 with 0.
+        require(all(valid_row_id(key, tables) for key in stage.outcomes))
+        require(all(valid_row_id(key, tables) for key in stage.deaths))
         children, dead = iter(stage.rows), set()
         require(len(stage.outcomes) == len(inputs))
         for row in inputs:
@@ -366,11 +391,14 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int) -> None:
                 bindings = (row.bindings | {d.key.alias: partition[i] if partition else d.join}
                             if isinstance(op, Dimension) else row.bindings)
                 child, expected = next(children, None), Row(row.fact, stage.source, bindings, parent)
-                require(child is not None and child == expected and child.id == expected.id)
+                require(child is not None and valid_row_id(child.parent, tables)
+                        and valid_row_id(child.id, tables) and child == expected and child.id == expected.id)
         require(next(children, None) is None and stage.deaths == dead)
+        require(len({r.id for r in stage.rows}) == len(stage.rows))
         inputs = stage.rows
     require(len(terminal) == len(inputs))
-    require(all(t.row.id == r.id and t == project(q, r, scale) for r, t in zip(inputs, terminal)))
+    require(all(valid_row_id(t.row.id, tables) and (t.row.parent is None or valid_row_id(t.row.parent, tables))
+                and t.row.id == r.id and t == project(q, r, scale) for r, t in zip(inputs, terminal)))
 
 
 class Evidence(NamedTuple):

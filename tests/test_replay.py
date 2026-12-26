@@ -1,5 +1,6 @@
 """Checked Phase 2 using real snapshots and the installed CLI."""
 import sys
+from dataclasses import replace
 from decimal import Decimal
 from time import perf_counter
 
@@ -336,6 +337,77 @@ def test_check_c_rejects_invalid_physical_identity(case, role, kind, corruption,
     monkeypatch.setattr(command, "run_phase2", corrupt_phase2)
     monkeypatch.setattr(sys, "argv", [
         "tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", fact,
+        "--by", "region", "--measure", "revenue", "--out", str(case.out), *flags,
+    ])
+    assert command.main() == 4
+    out, err = capsys.readouterr()
+    assert not err and out.endswith("CHECK_C\n")
+    assert "Cohort" not in out and "Check C: passed" not in out
+    assert not case.out.exists()
+
+
+@pytest.mark.parametrize("kind", ["duckdb", "parquet"])
+@pytest.mark.parametrize("target", ["binding", "binding_list", "parent", "outcome", "death",
+                                    "terminal_binding", "terminal_parent", "partition", "winner"])
+def test_check_c_rejects_invalid_recorded_identity(case, kind, target, monkeypatch, capsys):
+    relation, flags = "addresses", []
+    if kind == "parquet":
+        path = case.root / "addresses.parquet"
+        with connect(str(case.db), read_only=True) as db:
+            db.sql("SELECT * FROM addresses ORDER BY priority").write_parquet(str(path))
+        relation, flags = "parquet_addresses", ["--parquet", f"parquet_addresses={path}"]
+    if target in ("partition", "winner"):
+        new = (f"with d as (select * from {relation} qualify row_number() over "
+               "(partition by customer order by priority desc)=1) "
+               + JOIN.format("where o.id = 10").replace("addresses a", "d a"))
+    else:
+        new = JOIN.format("where a.priority = 1").replace("addresses", relation)
+    case.queries(SIMPLE.replace("group by", "where id < 0 group by"), new)
+
+    def wrong_key(key, convert):
+        fact, source, (root, witness) = key
+        return fact, source, (root, (*witness[:-1], convert(witness[-1])))
+
+    def corrupt_phase2(old, left, new, right, summary, limit):
+        evidence = run_phase2(old, left, new, right, summary, limit)
+        trace = evidence.new
+        join, test = trace.stages
+        terminal, = trace.terminal
+        if target in ("binding", "binding_list", "terminal_binding"):
+            row = terminal.row if target == "terminal_binding" else join.rows[0]
+            base = row.bindings["a"]
+            identity = base.identity
+            invalid = list(identity) if target == "binding_list" else (*identity[:-1], bool(identity[-1]))
+            altered = row._replace(bindings=row.bindings | {"a": replace(base, identity=invalid)})
+            if target == "terminal_binding":
+                trace.terminal[0] = terminal._replace(row=altered)
+            else:
+                join.rows[0] = altered
+        elif target == "parent":
+            row = test.rows[0]
+            test.rows[0] = row._replace(parent=wrong_key(row.parent, bool))
+        elif target == "terminal_parent":
+            trace.terminal[0] = terminal._replace(row=terminal.row._replace(parent=wrong_key(terminal.row.parent, bool)))
+        elif target == "outcome":
+            key = join.rows[0].id
+            test.outcomes[wrong_key(key, float)] = test.outcomes.pop(key)
+        elif target == "death":
+            key = join.rows[1].id
+            test.deaths.remove(key)
+            test.deaths.add(wrong_key(key, bool))
+        elif target == "partition":
+            rows = join.operation.partitions[1]
+            base = rows[0]
+            rows[0] = replace(base, identity=(*base.identity[:-1], True))
+        else:
+            winner, = join.operation.winners[1]
+            join.operation.winners[1] = ((*winner[:-1], True),)
+        check_b(trace, summary.new_contributions, summary.changed_facts)
+        return evidence
+
+    monkeypatch.setattr(command, "run_phase2", corrupt_phase2)
+    monkeypatch.setattr(sys, "argv", [
+        "tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", "orders.id",
         "--by", "region", "--measure", "revenue", "--out", str(case.out), *flags,
     ])
     assert command.main() == 4
