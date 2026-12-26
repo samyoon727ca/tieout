@@ -12,7 +12,7 @@ import duckdb
 
 from . import frontend
 from .frontend import DECIMAL, INTEGER, Column, Predicate, Query, Source
-from .phase1 import ABSENT, Phase1Summary, State, to_units
+from .phase1 import ABSENT, Phase1Error, Phase1Summary, State, to_units
 from .preflight import Identity, Lookup
 from .snapshot import NAME, Snapshot, Table, connect
 
@@ -455,7 +455,7 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int, lookups: Sequence
             limit: int | None = None, snap: Snapshot | None = None, query: Query | QueryBinding | None = None) -> None:
     try:
         _check_c(trace, changed, scale, lookups, limit, snap, query)
-    except (duckdb.Error, ArithmeticError) as error:
+    except (duckdb.Error, ArithmeticError, Phase1Error) as error:
         raise ReplayError("CHECK_C") from error
 
 
@@ -509,7 +509,7 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int, lookups: Sequenc
         require(type(stage.outcomes) is dict and type(stage.deaths) is set and type(stage.rows) is list)
         require(all(valid_row_id(key, tables) for key in stage.outcomes))
         require(all(valid_row_id(key, tables) for key in stage.deaths))
-        children, dead = iter(stage.rows), set()
+        children, dead, end = iter(stage.rows), set(), object()
         require(len(stage.outcomes) == len(inputs))
         for row in inputs:
             require((parent := row.id) in stage.outcomes)
@@ -529,7 +529,7 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int, lookups: Sequenc
                             if isinstance(op, Dimension) else row.bindings)
                 child, expected_row = next(children, None), Row(row.fact, stage.source, bindings, parent)
                 require(child is not None and _same_row(child, expected_row) and valid_row_id(child.parent, tables) and valid_row_id(child.id, tables))
-        require(next(children, None) is None and stage.deaths == dead)
+        require(next(children, end) is end and stage.deaths == dead)
         require(len({r.id for r in stage.rows}) == len(stage.rows))
         inputs = stage.rows
     require(len(terminal) == len(inputs))

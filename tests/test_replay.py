@@ -1320,6 +1320,7 @@ def test_check_c_rejects_malformed_lookup_metadata_with_replay_error(case, kind)
         files = (f"{relation}={path}",)
     new = JOIN.format("").replace("addresses", relation)
     with reconstructed(case, SIMPLE, new, *files) as (s, e):
+        assert s.scale == 2
         valid_lookup = e.new.stages[0].operation.lookup
         malformed_cases = [
             [valid_lookup._replace(key=valid_lookup.key._replace(name=None))],
@@ -1348,7 +1349,7 @@ def test_check_c_rejects_malformed_lookup_metadata_with_replay_error(case, kind)
                 with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                     check_c(trace, s.changed_facts, s.scale, lookups=bad_lookups)
                 assert err.value.exit_code == 4
-            for bad_scale in (-1, 39, True, "2"):
+            for bad_scale in (-1, 0, 1, 3, 39, True, "2"):
                 with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                     check_c(trace, s.changed_facts, bad_scale)
                 assert err.value.exit_code == 4
@@ -1356,6 +1357,11 @@ def test_check_c_rejects_malformed_lookup_metadata_with_replay_error(case, kind)
                 with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                     check_c(trace, bad_changed, s.scale)
                 assert err.value.exit_code == 4
+        bindings = bind_query(e.old.query), bind_query(e.new.query)
+        for bad_scale in (0, 1):
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s._replace(scale=bad_scale), e, queries=bindings)
+            assert err.value.exit_code == 4
 
         class LookupSub(Lookup):
             pass
@@ -1371,6 +1377,46 @@ def test_check_c_rejects_malformed_lookup_metadata_with_replay_error(case, kind)
             with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                 check_c(e.new, s.changed_facts, s.scale, lookups=bad_sub)
             assert err.value.exit_code == 4
+
+
+@pytest.mark.parametrize("kind", ["duckdb", "parquet"])
+@pytest.mark.parametrize("corruption", ["append_none", "append_none_empty", "prepend_none", "append_extra_row", "append_non_row"])
+def test_check_c_rejects_extra_none_and_non_row_in_stage_rows(case, kind, corruption, monkeypatch, capsys):
+    relation, flags = "addresses", []
+    if kind == "parquet":
+        path = case.root / "addresses.parquet"
+        with connect(str(case.db), read_only=True) as db:
+            db.sql("SELECT * FROM addresses ORDER BY priority").write_parquet(str(path))
+        relation, flags = "parquet_addresses", ["--parquet", f"parquet_addresses={path}"]
+    clause = "where o.amount > 100" if corruption == "append_none_empty" else ""
+    case.queries(SIMPLE, JOIN.format(clause).replace("addresses", relation))
+
+    def corrupt_phase2(old, left, new, right, summary, limit):
+        evidence = run_phase2(old, left, new, right, summary, limit)
+        trace = evidence.new
+        stage = trace.stages[-1]
+        if corruption == "append_none":
+            assert stage.rows
+            stage.rows.append(None)
+        elif corruption == "append_none_empty":
+            assert stage.rows == []
+            stage.rows.append(None)
+        elif corruption == "prepend_none":
+            stage.rows.insert(0, None)
+        elif corruption == "append_extra_row":
+            stage.rows.append(stage.rows[0])
+        else:
+            stage.rows.append("extra")
+        assert_only_c_fails(trace, summary.new_contributions, summary)
+        assert_only_c_fails(trace, summary.new_contributions, summary, left + right, limit)
+        return evidence
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", "orders.id",
+         "--by", "region", "--measure", "revenue", "--out", str(case.out), *flags],
+        case.out, corrupt_phase2,
+    )
 
 
 @pytest.mark.parametrize("corruption", ["extra_binding", "duplicate_fact_witness", "wrong_relation"])
