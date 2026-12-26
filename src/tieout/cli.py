@@ -8,7 +8,7 @@ from .core import reconcile as rec
 from .core.frontend import INTEGER, Query
 from .core.phase1 import Phase1Error, Phase1Summary, format_summary, run_phase1
 from .core.preflight import audit, prepare
-from .core.replay import ReplayError, run_phase2
+from .core.replay import ReplayError, bind_query, run_phase2
 from .core.snapshot import NAME, VERSIONS, Fence, local, snapshot
 from .example import refactor
 
@@ -51,6 +51,7 @@ def main() -> int:
             if snap.db.execute(f'SELECT 1 FROM {fact.sql} GROUP BY "{key}" HAVING "{key}" IS NULL OR count(*)>1 LIMIT 1').fetchall():
                 raise ValueError("FACT_KEY")
             fingerprints = {n: snap.tables[n].fingerprint(snap.db) for n in sorted(old.relations | new.relations)}
+            bindings = bind_query(old), bind_query(new)
             try:
                 left, right = prepare(old), prepare(new)
                 ties = audit(old, left) + audit(new, right)
@@ -64,7 +65,7 @@ def main() -> int:
                 summary = run_phase1(old, left, new, right)
                 try:
                     evidence = run_phase2(old, left, new, right, summary, args.evidence_budget)
-                    result = rec.reconcile(summary, evidence, args.unit or "")
+                    result = rec.reconcile(summary, evidence, args.unit or "", queries=bindings, limit=args.evidence_budget, snap=snap)
                 except ReplayError as error:
                     failure = error
         if result is not None and summary is not None and args.out is not None:
