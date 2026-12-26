@@ -438,19 +438,19 @@ def _verify_candidates(q: Query, d: Lookup, roots: list[Row], candidates: list[B
 
 
 def check_c(trace: Trace, changed: frozenset[int], scale: int, lookups: Sequence[Lookup] | None = None,
-            limit: int | None = None, snap: Snapshot | None = None) -> None:
+            limit: int | None = None, snap: Snapshot | None = None, query: Query | None = None) -> None:
     try:
-        _check_c(trace, changed, scale, lookups, limit, snap)
+        _check_c(trace, changed, scale, lookups, limit, snap, query)
     except (duckdb.Error, ArithmeticError) as error:
         raise ReplayError("CHECK_C") from error
 
 
-def _check_c(trace: Trace, changed: frozenset[int], scale: int,
-             lookups: Sequence[Lookup] | None, limit: int | None, snap: Snapshot | None) -> None:
+def _check_c(trace: Trace, changed: frozenset[int], scale: int, lookups: Sequence[Lookup] | None,
+             limit: int | None, snap: Snapshot | None, query: Query | None) -> None:
     require(type(trace) is Trace and all(type(fid) is int for fid in changed)
             and (limit is None or (type(limit) is int and limit >= 0 and len(changed) <= limit)))
     q, inputs, stages, terminal = trace
-    require(type(q) is Query and type(q.snap) is Snapshot and (snap is None or q.snap is snap)
+    require(type(q) is Query and (query is None or q is query) and type(q.snap) is Snapshot and (snap is None or q.snap is snap)
             and type(inputs) is list and type(stages) is list and type(terminal) is list and all(type(s) is Stage for s in stages)
             and _same_value(tuple(s.source for s in stages), (*q.joins, *q.filters[""])))
     tables, fact = q.snap.tables, q.snap.tables[q.fact]
@@ -545,15 +545,15 @@ class Evidence(NamedTuple):
 
 def run_phase2(old: Query, left: list[Lookup], new: Query, right: list[Lookup],
                summary: Phase1Summary, limit: int = 5_000_000) -> Evidence:
-    require(type(old) is Query and type(new) is Query and type(old.snap) is Snapshot and old.snap is new.snap)
-    budget, changed, lookups = Budget(limit), summary.changed_facts, left + right
+    require(type(old) is Query and type(new) is Query and type(old.snap) is Snapshot and old.snap is new.snap and old.side == "old" and new.side == "new" and (old.fact, old.fact_key) == (new.fact, new.fact_key))
+    budget, changed, lookups, trusted = Budget(limit), summary.changed_facts, left + right, query_lookups(old) + query_lookups(new)
     try:
         bases = retrieve(old, lookups, changed, budget)
         traces = []
         for q, dims, states in ((old, left, summary.old_contributions), (new, right, summary.new_contributions)):
             trace = replay(q, dims, bases, summary.scale, budget)
             check_b(trace, states, changed)
-            check_c(trace, changed, summary.scale, lookups=lookups, limit=limit, snap=old.snap)
+            check_c(trace, changed, summary.scale, lookups=trusted, limit=limit, snap=old.snap, query=q)
             traces.append(trace)
         return Evidence(bases, traces[0], traces[1], budget.retained)
     except (duckdb.Error, ArithmeticError) as error:

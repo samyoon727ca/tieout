@@ -246,7 +246,7 @@ def explain(fact_id: int, payload: dict[str, Any], scale: int, fetch: Callable[[
 def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], partitions: tuple[Events, ...], queries: tuple[Query, Query] | None) -> dict[int, FactEvidence]:
     cache: dict[tuple[str, int], Partition] = {}
     bindings: dict[str, tuple[list[str], list[str], Query | None]] = {s: ([], [], None) for s in ("old", "new")}
-    require(queries is None or (len(queries) == 2 and all(type(q) is Query for q in queries) and type(queries[0].snap) is Snapshot and queries[0].snap is queries[1].snap), "CHECK_C")
+    require(queries is None or (type(queries) is tuple and len(queries) == 2 and all(type(q) is Query for q in queries) and type(queries[0].snap) is Snapshot and queries[0].snap is queries[1].snap and (queries[0].side, queries[1].side) == ("old", "new") and (queries[0].fact, queries[0].fact_key) == (queries[1].fact, queries[1].fact_key)), "CHECK_C")
     bindings.update({q.side: (list(map(span_ref, q.sources)), [span_ref(q.group_span), span_ref(q.measure_span)], q) for q in queries or ()})
     try:
         require(len({tuple(p["old"][2][2]["physical_identity"]) for p in payloads.values()}) == len(payloads))
@@ -259,16 +259,17 @@ def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], p
         raise ReconcileError("INCOMPLETE_EVIDENCE") from error
 def check_coverage(summary: Phase1Summary, facts: dict[int, FactEvidence], partitions: tuple[Events, ...], queries: tuple[Query, Query] | None = None) -> None:
     require(facts == checked_facts(summary, {f: e.payload for f, e in facts.items()}, partitions, queries))
-def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "", limit: int | None = None, snap: Snapshot | None = None) -> Reconciliation:
+def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "", limit: int | None = None, snap: Snapshot | None = None, queries: tuple[Query, Query] | None = None) -> Reconciliation:
     partitions: list[Events] = []
-    require(type(evidence.old) is Trace and type(evidence.new) is Trace and type(old_q := evidence.old.query) is Query and type(new_q := evidence.new.query) is Query, "CHECK_C")
-    target = old_q.snap if snap is None else snap
-    require(type(target) is Snapshot and old_q.snap is target and new_q.snap is target and old_q.side == "old" and new_q.side == "new" and (old_q.fact, old_q.fact_key) == (new_q.fact, new_q.fact_key), "CHECK_C")
+    require(type(evidence) is Evidence and type(evidence.old) is Trace and type(evidence.new) is Trace and (queries is None or (type(queries) is tuple and len(queries) == 2)), "CHECK_C")
+    old_q, new_q = (evidence.old.query, evidence.new.query) if queries is None else queries
+    target = old_q.snap if snap is None and type(old_q) is Query else snap
+    require(type(old_q) is Query and type(new_q) is Query and evidence.old.query is old_q and evidence.new.query is new_q and type(target) is Snapshot and old_q.snap is target and new_q.snap is target and old_q.side == "old" and new_q.side == "new" and (old_q.fact, old_q.fact_key) == (new_q.fact, new_q.fact_key), "CHECK_C")
     lookups = query_lookups(old_q) + query_lookups(new_q)
-    for trace in (evidence.old, evidence.new):
-        check_c(trace, summary.changed_facts, summary.scale, lookups=lookups, limit=limit, snap=target)
+    for trace, expected in ((evidence.old, old_q), (evidence.new, new_q)):
+        check_c(trace, summary.changed_facts, summary.scale, lookups=lookups, limit=limit, snap=target, query=expected)
     left, right = observe(evidence.old, partitions), observe(evidence.new, partitions)
-    facts = checked_facts(summary, {f: {"old": left[f], "new": right[f]} for f in left}, tuple(partitions), (evidence.old.query, evidence.new.query))
+    facts = checked_facts(summary, {f: {"old": left[f], "new": right[f]} for f in left}, tuple(partitions), (old_q, new_q))
     return group_facts(summary, facts, unit, tuple(partitions))
 def reconcile_evidence(summary: Phase1Summary, facts: dict[int, FactEvidence], unit: str = "", partitions: tuple[Events, ...] = (), queries: tuple[Query, Query] | None = None) -> Reconciliation:
     check_coverage(summary, {f: e for f, e in facts.items() if e.payload and any(c and c[0] in PRIMARY for c in e.categories)}, partitions, queries)

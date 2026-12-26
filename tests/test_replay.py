@@ -569,6 +569,168 @@ def test_reconcile_rejects_mixed_live_parquet_snapshots(case):
         assert err.value.exit_code == 4
 
 
+@pytest.mark.parametrize("mode", ["substitute_old", "rebound_old", "substitute_new", "same_key_cte_filter"])
+def test_reconcile_rejects_same_snapshot_query_substitution(tmp_path, mode, monkeypatch, capsys):
+    demo = tmp_path / "demo"
+    refactor(str(demo))
+    fact_only = demo / "fact_only.sql"
+    fact_only.write_text("SELECT status AS region, SUM(amount) AS revenue FROM orders GROUP BY status\n")
+    with connect(str(demo / "snap.duckdb")) as db:
+        db.execute("""
+            ALTER TABLE addresses ADD COLUMN customer_xx INTEGER;
+            UPDATE addresses SET customer_xx = CASE WHEN address_id = 91 THEN 99 ELSE customer_id END;
+            ALTER TABLE addresses ADD COLUMN is_curr_xx BOOLEAN;
+            UPDATE addresses SET is_curr_xx = CASE WHEN address_id = 88 THEN FALSE ELSE is_current END;
+        """)
+    review = demo / "review.duckdb"
+    if mode == "same_key_cte_filter":
+        old_path, new_path = demo / "old.sql", demo / "new.sql"
+    elif mode == "substitute_new":
+        old_path, new_path = fact_only, demo / "old.sql"
+    else:
+        old_path, new_path = demo / "old.sql", fact_only
+    args = Namespace(
+        sql=[str(old_path), str(new_path)], db=str(demo / "snap.duckdb"), fact="orders.order_id",
+        by="region", measure="revenue", out=None, unit=None, parquet=[], threads=None,
+        evidence_budget=5_000_000,
+    )
+
+    def build_alt(old, new, summary, limit):
+        if mode == "same_key_cte_filter":
+            alt_sql = new.sql.replace("is_current = TRUE", "is_curr_xx = TRUE")
+            alt_new = Query(alt_sql, "new", new.snap, args)
+            assert alt_new.sources == new.sources
+            alt_right = prepare(alt_new)
+            assert run_phase1(old, prepare(old), alt_new, alt_right) == summary
+            e_alt = run_phase2(old, prepare(old), alt_new, alt_right, summary, limit)
+            assert [b.business["address_id"] for b in e_alt.new.stages[0].operation.partitions[1]] == [91]
+            return alt_new, alt_right, e_alt
+        target = new if mode == "substitute_new" else old
+        alt_sql = target.sql.replace("PARTITION BY customer_id", "PARTITION BY customer_xx").replace("a.customer_id", "a.customer_xx")
+        alt_q = Query(alt_sql, target.side, target.snap, args)
+        assert alt_q.sources == target.sources
+        alt_dims = prepare(alt_q)
+        if mode == "substitute_new":
+            assert run_phase1(old, prepare(old), alt_q, alt_dims) == summary
+            e_alt = run_phase2(old, prepare(old), alt_q, alt_dims, summary, limit)
+            assert [b.business["address_id"] for b in e_alt.new.stages[0].operation.partitions[1]] == [88]
+        else:
+            assert run_phase1(alt_q, alt_dims, new, prepare(new)) == summary
+            e_alt = run_phase2(alt_q, alt_dims, new, prepare(new), summary, limit)
+            assert [b.business["address_id"] for b in e_alt.old.stages[0].operation.partitions[1]] == [88]
+        return alt_q, alt_dims, e_alt
+
+    with snapshot(args) as snap:
+        old = Query(old_path.read_text(), "old", snap, args)
+        new = Query(new_path.read_text(), "new", snap, args)
+        left, right = prepare(old), prepare(new)
+        s1 = run_phase1(old, left, new, right)
+        e1 = run_phase2(old, left, new, right, s1)
+        alt_q, alt_dims, e_alt = build_alt(old, new, s1, 5_000_000)
+        if mode in ("substitute_old", "rebound_old"):
+            assert [b.business["address_id"] for b in e1.old.stages[0].operation.partitions[1]] == [88, 91]
+            bad_trace = e_alt.old._replace(query=old) if mode == "rebound_old" else e_alt.old
+            check_b(bad_trace, s1.old_contributions, s1.changed_facts)
+            mixed = Evidence(e1.bases, bad_trace, e1.new, e1.retained)
+            for kwargs in ({"query": old}, {"lookups": left + right}):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    check_c(bad_trace, s1.changed_facts, s1.scale, **kwargs)
+                assert err.value.exit_code == 4
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                run_phase2(old, alt_dims, new, right, s1)
+            assert err.value.exit_code == 4
+        else:
+            expected_ids = [91, 88] if mode == "same_key_cte_filter" else [88, 91]
+            assert [b.business["address_id"] for b in e1.new.stages[0].operation.partitions[1]] == expected_ids
+            check_b(e_alt.new, s1.new_contributions, s1.changed_facts)
+            mixed = Evidence(e1.bases, e1.old, e_alt.new, e1.retained)
+            for bad_trace in (e_alt.new, e_alt.new._replace(query=new)):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    check_c(bad_trace, s1.changed_facts, s1.scale, query=new)
+                assert err.value.exit_code == 4
+        for bound in (None, snap):
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s1, mixed, snap=bound, queries=(old, new))
+            assert err.value.exit_code == 4
+        if mode == "substitute_old":
+            rec1 = core.reconcile(s1, e1, snap=snap, queries=(old, new))
+            for bad_queries in ((alt_q, new), (old, old), (new, old), (old,)):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    core.reconcile(s1, e1, snap=snap, queries=bad_queries)
+                assert err.value.exit_code == 4
+            for bad_queries in ((old, old), (new, old)):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    core.reconcile_evidence(s1, rec1.facts, "", rec1.partitions, bad_queries)
+                assert err.value.exit_code == 4
+
+    def swap_query(old, left, new, right, summary, limit):
+        e1 = run_phase2(old, left, new, right, summary, limit)
+        _, _, e_alt = build_alt(old, new, summary, limit)
+        if mode == "rebound_old":
+            return Evidence(e1.bases, e_alt.old._replace(query=old), e1.new, e1.retained)
+        if mode == "substitute_old":
+            return Evidence(e1.bases, e_alt.old, e1.new, e1.retained)
+        return Evidence(e1.bases, e1.old, e_alt.new, e1.retained)
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(old_path), str(new_path), "--db", str(demo / "snap.duckdb"),
+         "--fact", "orders.order_id", "--by", "region", "--measure", "revenue", "--out", str(review)],
+        review, swap_query,
+    )
+
+
+def test_reconcile_rejects_same_snapshot_parquet_query_substitution(case, monkeypatch, capsys):
+    path = case.root / "addresses.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        db.sql("""
+            SELECT *, CASE WHEN priority = 2 THEN 99 ELSE customer END AS cust_xxx
+            FROM addresses ORDER BY priority
+        """).write_parquet(str(path))
+    old_sql = ("with d as (select * from parquet_addresses qualify row_number() over "
+               "(partition by customer order by priority asc) = 1) "
+               "select d.label as region, sum(o.amount) as revenue from orders o "
+               "join d on o.customer = d.customer group by d.label")
+    alt_sql = old_sql.replace("partition by customer", "partition by cust_xxx").replace("d.customer", "d.cust_xxx")
+    case.queries(old_sql, SIMPLE)
+    args = case.args(f"parquet_addresses={path}")
+    args.out = None
+
+    with snapshot(args) as snap:
+        old, new = Query(old_sql, "old", snap, args), Query(SIMPLE, "new", snap, args)
+        alt_old = Query(alt_sql, "old", snap, args)
+        assert alt_old.sources == old.sources
+        left, right, alt_left = prepare(old), prepare(new), prepare(alt_old)
+        s1 = run_phase1(old, left, new, right)
+        assert run_phase1(alt_old, alt_left, new, right) == s1
+        e1 = run_phase2(old, left, new, right, s1)
+        e_alt = run_phase2(alt_old, alt_left, new, right, s1)
+        assert len(e1.old.stages[0].operation.partitions[1]) == 2
+        assert len(e_alt.old.stages[0].operation.partitions[1]) == 1
+        check_b(e_alt.old, s1.old_contributions, s1.changed_facts)
+        mixed = Evidence(e1.bases, e_alt.old, e1.new, e1.retained)
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            check_c(e_alt.old, s1.changed_facts, s1.scale, query=old)
+        assert err.value.exit_code == 4
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            core.reconcile(s1, mixed, snap=snap, queries=(old, new))
+        assert err.value.exit_code == 4
+
+    def swap_query(old, left, new, right, summary, limit):
+        e1 = run_phase2(old, left, new, right, summary, limit)
+        alt_old = Query(alt_sql, "old", old.snap, args)
+        e_alt = run_phase2(alt_old, prepare(alt_old), new, right, summary, limit)
+        return Evidence(e1.bases, e_alt.old, e1.new, e1.retained)
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", "orders.id",
+         "--by", "region", "--measure", "revenue", "--out", str(case.out),
+         "--parquet", f"parquet_addresses={path}"],
+        case.out, swap_query,
+    )
+
+
 @pytest.mark.parametrize("kind", ["duckdb", "parquet"])
 @pytest.mark.parametrize("omission", ["losing_competitor", "filtered_row"])
 def test_check_c_rejects_omitted_dimension_candidate(case, kind, omission, monkeypatch, capsys):
