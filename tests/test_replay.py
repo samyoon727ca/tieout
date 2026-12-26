@@ -1,5 +1,6 @@
 """Checked Phase 2 using real snapshots and the installed CLI."""
 import sys
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
@@ -366,6 +367,47 @@ def test_check_c_rejects_omitted_dimension_candidate(case, kind, omission, monke
         else:
             assert list(target.filters.values()) == [False]
         dim.candidates.remove(target)
+        assert_only_c_fails(evidence.new, summary.new_contributions, summary)
+        assert_only_c_fails(evidence.new, summary.new_contributions, summary, left + right, limit)
+        return evidence
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", "orders.id",
+         "--by", "region", "--measure", "revenue", "--out", str(case.out), *flags],
+        case.out, corrupt_phase2,
+    )
+
+
+@pytest.mark.parametrize("kind", ["duckdb", "parquet"])
+@pytest.mark.parametrize("tamper", ["reordered_forged", "reordered_only", "forged_later_filter", "dict_subclass"])
+def test_check_c_rejects_reordered_or_forged_cte_filter_tests(case, kind, tamper, monkeypatch, capsys):
+    relation, flags = "addresses", []
+    if kind == "parquet":
+        path = case.root / "addresses.parquet"
+        with connect(str(case.db), read_only=True) as db:
+            db.sql("SELECT * FROM addresses ORDER BY priority").write_parquet(str(path))
+        relation, flags = "parquet_addresses", ["--parquet", f"parquet_addresses={path}"]
+    new = (f"with d as (select * from {relation} where priority > 1 and label = 'E') "
+           "select a.label as region, sum(o.amount) as revenue from orders o "
+           "left join d a on o.customer=a.customer group by a.label")
+    case.queries(SIMPLE, new)
+
+    def corrupt_phase2(old, left, new, right, summary, limit):
+        evidence = run_phase2(old, left, new, right, summary, limit)
+        dim = evidence.new.stages[0].operation
+        first, second = list(dim.tests)
+        row = next(b for b in dim.candidates if b.values["priority"] == 1 and b.values["label"] == "E")
+        assert row.filters == {first: False} and second not in row.filters
+        if tamper == "reordered_forged":
+            dim.tests = {second: dim.tests[second], first: dim.tests[first]}
+            row.filters[second] = False
+        elif tamper == "reordered_only":
+            dim.tests = {second: dim.tests[second], first: dim.tests[first]}
+        elif tamper == "forged_later_filter":
+            row.filters[second] = False
+        else:
+            dim.tests = OrderedDict(dim.tests)
         assert_only_c_fails(evidence.new, summary.new_contributions, summary)
         assert_only_c_fails(evidence.new, summary.new_contributions, summary, left + right, limit)
         return evidence

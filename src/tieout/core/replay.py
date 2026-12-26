@@ -164,7 +164,8 @@ def dimension(q: Query, d: Lookup, roots: list["Row"], candidates: list[Base], b
         key = base.values.get(d.key.name)
         if key not in needed:
             continue
-        for span, test in dim.tests.items():
+        tests = iter(dim.tests.items())
+        for span, test in tests:
             truth = test.evaluate(base.values[test.condition.column.name])
             if budget is None:
                 require(span in base.filters and base.filters[span] is truth)
@@ -173,6 +174,9 @@ def dimension(q: Query, d: Lookup, roots: list["Row"], candidates: list[Base], b
                     budget.charge()
                 base.filters[span] = truth
             if truth is not True:
+                if budget is None:
+                    require(all(s not in base.filters for s, _ in tests)
+                            and (not d.qualify or d.qualify not in base.ranks))
                 break
         else:
             dim.partitions.setdefault(key, []).append(base)
@@ -387,10 +391,10 @@ def _same_base(actual: object, expected: Base) -> bool:
 
 
 def _same_bindings(actual: dict[str, Base | Source], expected: dict[str, Base | Source]) -> bool:
-    return all(
+    return (type(actual) is dict and list(actual) == list(expected) and all(
         (type(v) is Source and v == ev) or (isinstance(ev, Base) and _same_base(v, ev))
         for v, ev in zip(actual.values(), expected.values(), strict=True)
-    )
+    ))
 
 
 def _verify_snapshot_rows(q: Query, name: str, where_sql: str, params: list[Any],
@@ -419,7 +423,8 @@ def _verify_candidates(q: Query, d: Lookup, roots: list[Row], candidates: list[B
     fact, table = q.snap.tables[q.fact], q.snap.tables[d.relation]
     for base in candidates:
         require(isinstance(base, Base) and valid_identity(base.identity, d.relation, table)
-                and type(base.values) is dict and type(base.business) is dict)
+                and type(base.values) is dict and type(base.business) is dict
+                and type(base.filters) is dict and type(base.ranks) is dict)
     require(all(a.identity[-1] < b.identity[-1] for a, b in pairwise(candidates)))
     if not ids:
         require(not candidates)
@@ -504,10 +509,15 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int,
             seen_rows[relation] = max(seen_rows.get(relation, 0), len(op.candidates))
             require(limit is None or sum(seen_rows.values()) <= limit)
             _verify_candidates(q, d, trace.roots, op.candidates, ids, lookups)
-            require(all(valid_identity(w, relation, table) for winners in op.winners.values() for w in winners))
+            require(type(op.winners) is dict and all(
+                type(winners) is tuple and all(valid_identity(w, relation, table) for w in winners)
+                for winners in op.winners.values()))
             rebuilt = dimension(q, d, trace.roots, op.candidates, None)
             # Reconciliation reads filter and rank evidence from the partition entries.
-            require(op.tests == rebuilt.tests and op.winners == rebuilt.winners
+            require(type(op.tests) is dict and list(op.tests) == list(rebuilt.tests)
+                    and all(type(k) is Source and type(v) is Test and _same_value(v.literal, rv.literal)
+                            for (k, v), rv in zip(op.tests.items(), rebuilt.tests.values(), strict=True))
+                    and op.tests == rebuilt.tests and op.winners == rebuilt.winners and type(op.partitions) is dict
                     and {(type(k), k) for k in op.partitions} == {(type(k), k) for k in rebuilt.partitions}
                     and {(type(k), k) for k in op.winners} == {(type(k), k) for k in rebuilt.winners}
                     and all(type(recorded := op.partitions[key]) is list and len(recorded) == len(rows)
@@ -545,7 +555,8 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int,
         inputs = stage.rows
     require(len(terminal) == len(inputs))
     require(all(valid_row_id(t.row.id, tables) and (t.row.parent is None or valid_row_id(t.row.parent, tables))
-                and t.row.id == r.id and t == project(q, r, scale) and _same_bindings(t.row.bindings, r.bindings)
+                and type(t) is Terminal and t.row.id == r.id and t == (proj := project(q, r, scale))
+                and _same_value(t[1:], proj[1:]) and _same_bindings(t.row.bindings, r.bindings)
                 for r, t in zip(inputs, terminal)))
 
 
