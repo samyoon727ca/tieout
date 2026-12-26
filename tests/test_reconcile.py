@@ -1,7 +1,8 @@
 """Installed-CLI and core tests for cohorts, offsets, reconciliation, artifacts, and show."""
 import json
 import sys
-from unittest.mock import MagicMock, patch
+from functools import partial
+from unittest.mock import MagicMock
 
 import pytest
 from conftest import SIMPLE
@@ -240,12 +241,15 @@ def test_unsupported_link(case, monkeypatch):
     (case.root / "sitecustomize.py").write_text("import errno, os\ndef fail(*args): raise OSError(errno.ENOTSUP, 'unsupported')\nos.link = fail\n")
     monkeypatch.setenv("PYTHONPATH", str(case.root))
     assert case.reject(2) == "OUTPUT_PUBLISH\n" and not list(case.root.glob(".tieout-*"))
-@patch("duckdb.connect")
-def test_show_fence_propagates_exit_6(factory, tmp_path, monkeypatch, capsys):
-    factory.return_value.execute.return_value.fetchall.return_value = [("autoinstall_known_extensions", "true")]
-    (rev := tmp_path / "good.duckdb").write_bytes(b"")
-    monkeypatch.setattr(sys, "argv", ["tieout", "show", str(rev), "--fact", "20"])
-    assert cli.main() == 6 and capsys.readouterr() == ("", "EXTENSIONS\n") and factory.return_value.close.call_count == 1
+
+def test_show_fence_propagates_exit_6(tmp_path, monkeypatch, capsys):
+    setup = str(tmp_path / "setup.duckdb")
+    with connect(setup) as db:
+        db.execute("CREATE MACRO duckdb_settings() AS TABLE SELECT 'autoinstall_known_extensions' AS name, 'true' AS value")
+    monkeypatch.setattr(core, "connect", partial(connect, setup))
+    monkeypatch.setattr(sys, "argv", ["tieout", "show", setup, "--fact", "20"])
+    assert cli.main() == 6 and capsys.readouterr() == ("", "EXTENSIONS\n")
+
 
 def test_malformed_artifacts_rejected(case):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))

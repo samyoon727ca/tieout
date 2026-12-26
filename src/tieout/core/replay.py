@@ -368,7 +368,7 @@ def _same_value(actual: object, expected: object) -> bool:
     if isinstance(actual, tuple) and isinstance(expected, tuple):
         return len(actual) == len(expected) and all(_same_value(a, b) for a, b in zip(actual, expected, strict=True))
     if isinstance(actual, Decimal) and isinstance(expected, Decimal):
-        return actual == expected and actual.as_tuple() == expected.as_tuple()
+        return actual.as_tuple() == expected.as_tuple()
     return bool(actual == expected)
 
 
@@ -393,32 +393,30 @@ def _same_bindings(actual: dict[str, Base | Source], expected: dict[str, Base | 
     )
 
 
-def _same_rows(actual: list[Base], expected: list[Base]) -> bool:
-    return len(actual) == len(expected) and all(_same_base(a, b) for a, b in zip(actual, expected, strict=True))
-
-
-def _snapshot_rows(q: Query, name: str, where_sql: str, params: list[Any], cap: int, prefix: str = "") -> list[Base]:
-    require(cap >= 0)
+def _verify_snapshot_rows(q: Query, name: str, where_sql: str, params: list[Any],
+                          expected: list[Base], prefix: str = "") -> None:
+    cap = len(expected)
     table = q.snap.tables[name]
     cols, business = _projection(q, name, table)
     sql = (f'{prefix} SELECT {table.identity}, {", ".join(cols.values())} FROM {table.sql} {where_sql} '
            f'ORDER BY 1 LIMIT {min(cap + 1, 2**63 - 1)}')
     cur = q.snap.db.execute(sql, params)
-    rows: list[Base] = []
-    while len(rows) <= cap and (batch := cur.fetchmany(min(2048, cap + 1 - len(rows)))):
+    matched = 0
+    while batch := cur.fetchmany(min(2048, cap + 1 - matched)):
+        require(matched + len(batch) <= cap)
         for physical, *values in batch:
             identity: Identity = (name, table.filename, physical) if table.kind == "parquet" else (name, physical)
             row = Base(identity, dict(zip(cols, values, strict=True)))
             row.business = {k: row.values[k.lower()] for k in business}
-            rows.append(row)
-    require(len(rows) <= cap)
-    return rows
+            require(_same_base(expected[matched], row))
+            matched += 1
+        del batch
+    require(matched == cap)
 
 
 def _verify_candidates(q: Query, d: Lookup, roots: list[Row], candidates: list[Base], ids: list[str],
-                       lookups: Sequence[Lookup] | None, limit: int | None) -> None:
+                       lookups: Sequence[Lookup] | None) -> None:
     fact, table = q.snap.tables[q.fact], q.snap.tables[d.relation]
-    require(type(candidates) is list and (limit is None or len(candidates) <= limit))
     for base in candidates:
         require(isinstance(base, Base) and valid_identity(base.identity, d.relation, table)
                 and type(base.values) is dict and type(base.business) is dict)
@@ -437,9 +435,8 @@ def _verify_candidates(q: Query, d: Lookup, roots: list[Row], candidates: list[B
             raise ReplayError("CHECK_C") from error
         (needed_rows if in_needed else extra_rows).append(base)
     fact_cte = f'WITH changed AS (SELECT "{d.fact_key.name}" FROM {fact.sql} WHERE "{q.fact_key}" IN (SELECT unnest(?::HUGEINT[])))'
-    snap_needed = _snapshot_rows(q, d.relation, f'WHERE "{d.key.name}" IN (SELECT "{d.fact_key.name}" FROM changed)',
-                                 [ids], len(needed_rows), fact_cte)
-    require(_same_rows(needed_rows, snap_needed))
+    _verify_snapshot_rows(q, d.relation, f'WHERE "{d.key.name}" IN (SELECT "{d.fact_key.name}" FROM changed)',
+                          [ids], needed_rows, fact_cte)
     if lookups is not None:
         rel_lookups = [item for item in lookups if item.relation == d.relation]
         require(any(item.fact_key.name == d.fact_key.name and item.key.name == d.key.name for item in rel_lookups))
@@ -449,19 +446,17 @@ def _verify_candidates(q: Query, d: Lookup, roots: list[Row], candidates: list[B
         else:
             fact_cols = ", ".join(sorted({f'"{item.fact_key.name}"' for item in rel_lookups}))
             union_cte = f'WITH changed AS (SELECT {fact_cols} FROM {fact.sql} WHERE "{q.fact_key}" IN (SELECT unnest(?::HUGEINT[])))'
-            snap_union = _snapshot_rows(q, d.relation, f'WHERE {" OR ".join(tests)}', [ids], len(candidates), union_cte)
-            require(_same_rows(candidates, snap_union))
+            _verify_snapshot_rows(q, d.relation, f'WHERE {" OR ".join(tests)}', [ids], candidates, union_cte)
     elif extra_rows:
-        snap_extra = _snapshot_rows(q, d.relation, f"WHERE {table.identity} IN (SELECT unnest(?::BIGINT[]))",
-                                    [[b.identity[-1] for b in extra_rows]], len(extra_rows))
-        require(_same_rows(extra_rows, snap_extra))
+        _verify_snapshot_rows(q, d.relation, f"WHERE {table.identity} IN (SELECT unnest(?::BIGINT[]))",
+                              [[b.identity[-1] for b in extra_rows]], extra_rows)
 
 
 def check_c(trace: Trace, changed: frozenset[int], scale: int,
             lookups: Sequence[Lookup] | None = None, limit: int | None = None) -> None:
     try:
         _check_c(trace, changed, scale, lookups, limit)
-    except duckdb.Error as error:
+    except (duckdb.Error, ArithmeticError) as error:
         raise ReplayError("CHECK_C") from error
 
 
@@ -493,10 +488,8 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int,
     ids = [str(i) for i in sorted(changed)]
     seen_rows: dict[str, int] = {q.fact: len(changed)}
     if ids:
-        snap_facts = _snapshot_rows(q, q.fact, f'WHERE "{q.fact_key}" IN (SELECT unnest(?::HUGEINT[]))', [ids], len(changed))
-        snap_by_id = {b.identity: b for b in snap_facts}
-        require(len(snap_by_id) == len(snap_facts) == len(root_bases) and {b.values[q.fact_key] for b in snap_facts} == changed)
-        require(all((ref := snap_by_id.get(b.identity)) is not None and _same_base(b, ref) for b in root_bases))
+        root_bases.sort(key=lambda b: b.identity[-1])
+        _verify_snapshot_rows(q, q.fact, f'WHERE "{q.fact_key}" IN (SELECT unnest(?::HUGEINT[]))', [ids], root_bases)
     else:
         q.snap.db.execute("SELECT 1").fetchall()
     for stage in stages:
@@ -507,18 +500,19 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int,
             relation, _ = q.inputs.get(name, (name, []))
             require(d.qualify == q.qualifies.get(name) and d.relation == relation)
             table = tables[relation]
-            _verify_candidates(q, d, trace.roots, op.candidates, ids, lookups, limit)
+            require(type(op.candidates) is list)
             seen_rows[relation] = max(seen_rows.get(relation, 0), len(op.candidates))
             require(limit is None or sum(seen_rows.values()) <= limit)
-            require(all(valid_identity(b.identity, relation, table)
-                        for rows in op.partitions.values() for b in rows))
+            _verify_candidates(q, d, trace.roots, op.candidates, ids, lookups)
             require(all(valid_identity(w, relation, table) for winners in op.winners.values() for w in winners))
             rebuilt = dimension(q, d, trace.roots, op.candidates, None)
-            require(op == rebuilt
+            # Reconciliation reads filter and rank evidence from the partition entries.
+            require(op.tests == rebuilt.tests and op.winners == rebuilt.winners
                     and {(type(k), k) for k in op.partitions} == {(type(k), k) for k in rebuilt.partitions}
                     and {(type(k), k) for k in op.winners} == {(type(k), k) for k in rebuilt.winners}
-                    and all(_same_base(a, b) for key, rows in rebuilt.partitions.items()
-                            for a, b in zip(op.partitions[key], rows, strict=True)))
+                    and all(type(recorded := op.partitions[key]) is list and len(recorded) == len(rows)
+                            and all(a is b for a, b in zip(recorded, rows, strict=True))
+                            for key, rows in rebuilt.partitions.items()))
         else:
             require(stage.source in q.filters[""] and op == predicate(q, q.filters[""][stage.source]))
         # Inspect the recorded keys before lookups or equality can equate False or 0.0 with 0.

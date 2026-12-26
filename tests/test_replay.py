@@ -309,6 +309,33 @@ def test_check_c_rejects_omitted_demo_losing_competitor(tmp_path, monkeypatch, c
     )
 
 
+def test_check_c_rejects_copied_demo_losing_competitor(tmp_path, monkeypatch, capsys):
+    demo = tmp_path / "demo"
+    refactor(str(demo))
+    review = demo / "review.duckdb"
+
+    def corrupt_phase2(old, left, new, right, summary, limit):
+        evidence = run_phase2(old, left, new, right, summary, limit)
+        dim = evidence.new.stages[0].operation
+        partition = dim.partitions[1]
+        winner, loser = partition
+        assert winner.business == {"address_id": 91} and loser.business == {"address_id": 88}
+        assert loser.ranks[dim.lookup.qualify] == 2
+        span, = dim.tests
+        assert loser.filters[span] is True
+        partition[1] = replace(loser, filters=loser.filters | {span: 1})
+        assert partition[1] == loser and any(b is loser for b in dim.candidates)
+        assert_only_c_fails(evidence.new, summary.new_contributions, summary, left + right, limit)
+        return evidence
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(demo / "old.sql"), str(demo / "new.sql"), "--db", str(demo / "snap.duckdb"),
+         "--fact", "orders.order_id", "--by", "region", "--measure", "revenue", "--out", str(review)],
+        review, corrupt_phase2,
+    )
+
+
 @pytest.mark.parametrize("kind", ["duckdb", "parquet"])
 @pytest.mark.parametrize("omission", ["losing_competitor", "filtered_row"])
 def test_check_c_rejects_omitted_dimension_candidate(case, kind, omission, monkeypatch, capsys):
@@ -397,7 +424,7 @@ def test_check_c_rejects_nonexistent_or_swapped_snapshot_identity(case, kind, co
 
 @pytest.mark.parametrize("kind", ["duckdb", "parquet"])
 @pytest.mark.parametrize("corruption", [
-    "fact_value", "fact_bool_int", "fact_temporal", "fact_business",
+    "fact_value", "fact_bool_int", "fact_temporal", "fact_business", "fact_signaling_nan",
     "dim_value", "dim_temporal", "dim_business",
 ])
 def test_check_c_rejects_tampered_snapshot_values_and_business_keys(case, kind, corruption, monkeypatch, capsys):
@@ -438,6 +465,8 @@ def test_check_c_rejects_tampered_snapshot_values_and_business_keys(case, kind, 
                 witness.values["quantity"] = True
             elif corruption == "fact_temporal":
                 witness.values["placed"] = (0, "1999-01-01")
+            elif corruption == "fact_signaling_nan":
+                witness.values["amount"] = Decimal("sNaN")
             else:
                 witness.business["id"] = 999
         else:
@@ -523,6 +552,27 @@ def test_check_c_shared_lookup_occurrences(case, kind, mode, monkeypatch, capsys
          "--by", "region", "--measure", "revenue", "--out", str(case.out), *flags],
         case.out, corrupt_phase2,
     )
+
+
+def test_check_c_streams_overlapping_lookup_candidates_within_limit(case):
+    competitors = 4097
+    case.execute(f"""
+        create or replace table orders as select 10 id, 1 bill_id, 1 ship_id, 50 amount;
+        create or replace table addresses as
+        select 1 customer, i priority, i::varchar as label from range({competitors}) t(i);
+    """)
+    sql = ("with d as (select * from addresses qualify row_number() over "
+           "(partition by customer order by priority {}) = 1) "
+           "select d.label as region, sum(o.amount) as revenue from orders o "
+           "join d on o.{}=d.customer group by d.label")
+    with reconstructed(case, sql.format("asc", "bill_id"), sql.format("desc", "ship_id")) as (s, e):
+        assert s.changed_facts == {10} and len(e.bases["addresses"]) == competitors
+        assert e.retained == competitors + 9
+        lookups = prepare(e.old.query) + prepare(e.new.query)
+        for trace in (e.old, e.new):
+            check_c(trace, s.changed_facts, s.scale, lookups, limit=competitors + 1)
+            with pytest.raises(ReplayError, match="^CHECK_C$"):
+                check_c(trace, s.changed_facts, s.scale, lookups, limit=competitors)
 
 
 def test_check_c_rejects_closed_snapshot_and_budget_limit(case, monkeypatch, capsys):

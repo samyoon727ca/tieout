@@ -1,7 +1,6 @@
 import os
 import subprocess
 import sys
-from unittest.mock import patch
 
 import duckdb
 import pytest
@@ -60,12 +59,18 @@ def test_v16_refusal(case):
     assert run.returncode == 2 and not run.stdout and run.stderr == "OUTPUT_EXISTS\n"
     assert case.out.read_bytes() == b"preserve me"
 
-@patch("duckdb.connect")
-def test_v19_setup_failure(factory):
-    factory.return_value.execute.side_effect = RuntimeError("setup")
-    with pytest.raises(RuntimeError, match="setup"):
-        connect()
-    factory.return_value.close.assert_called_once_with()
+
+def test_v19_setup_failure(tmp_path):
+    path = str(tmp_path / "setup.duckdb")
+    with connect(path) as db:
+        db.execute("CREATE MACRO duckdb_settings() AS TABLE SELECT error('setup failed') AS name, '' AS value")
+    with pytest.raises(duckdb.Error) as error:
+        connect(path)
+    assert "setup failed" in str(error.value)
+    # The traceback still holds the failed connection. A different configuration can reopen the file.
+    with duckdb.connect(path, read_only=True) as reopened:
+        assert reopened.execute("SELECT 1").fetchone() == (1,)
+
 
 def test_v19_offline(case):
     def verify(db):
