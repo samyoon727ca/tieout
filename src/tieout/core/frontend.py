@@ -1,12 +1,13 @@
 import re
 from argparse import Namespace
 from collections.abc import Iterator
-from typing import NamedTuple
+from typing import Any, NamedTuple
+from weakref import WeakKeyDictionary
 
 import duckdb
 import sqlglot
 
-from .snapshot import NAME, Fence, Snapshot
+from .snapshot import NAME, Fence, Snapshot, Table
 
 INTEGER = {"TINYINT": 3, "SMALLINT": 5, "INTEGER": 10, "BIGINT": 19, "HUGEINT": 39}
 ID = rf'(?:{NAME}|"{NAME}")'
@@ -31,6 +32,28 @@ class Column(NamedTuple):
 class Predicate(NamedTuple):
     column: Column
     test: str
+
+class QueryBinding(NamedTuple):
+    snap: Snapshot
+    meta: tuple[str, str, str, str, str, str]
+    state: tuple[Any, ...]
+_ORIGINALS: WeakKeyDictionary["Query", QueryBinding] = WeakKeyDictionary()
+
+def valid_source(source: object) -> bool:
+    return type(source) is Source and type(source.side) is str and type(source.kind) is str and all(type(x) is int and x >= 0 for x in source[2:])
+
+def freeze_value(x: object) -> Any:
+    t = type(x)
+    if t is str or (t is Source and valid_source(x)):
+        return x
+    if isinstance(x, (list, tuple)) and t in (Column, Predicate, Table, list, tuple):
+        return t, tuple(freeze_value(v) for v in x)
+    if t is dict and isinstance(x, dict):
+        return dict, tuple((freeze_value(k), freeze_value(v)) for k, v in x.items())
+    raise ValueError("CHECK_C")
+
+def snapshot_query(q: "Query") -> QueryBinding:
+    return QueryBinding(q.snap, (q.sql, q.side, q.fact, q.fact_key, q.by, q.measure_name), tuple(freeze_value(v) for v in (q.snap.tables, q.base, q.family, q.group, q.group_span, q.measure, q.measure_span, q.sources, q.scans, q.names, q.inputs, q.filters, q.qualifies, q.joins, q.orders, q.predicates)))
 
 def source_location(sql: str, i: int) -> tuple[int, int]:
     return sql.count("\n", 0, i) + 1, i - sql.rfind("\n", 0, i)
@@ -74,6 +97,7 @@ class Query:
             self.require(len(trees) == 1 and isinstance(trees[0], sqlglot.exp.Select), "STATEMENT", 0)
             self.tree = trees[0]
             self.relations = {n for n, _ in self.scans.values()} - self.ctes.keys()
+            _ORIGINALS[self] = snapshot_query(self)
         except sqlglot.errors.SqlglotError as error:
             details = error.errors if isinstance(error, sqlglot.ParseError) else []
             line, col = self.location(len(details[0]["start_context"]) if details else tokenizer._start)

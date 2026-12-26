@@ -12,9 +12,9 @@ from conftest import SIMPLE
 
 from tieout import cli as command
 from tieout.core import reconcile as core
-from tieout.core.frontend import Query
+from tieout.core.frontend import Column, Query
 from tieout.core.phase1 import format_summary, run_phase1
-from tieout.core.preflight import audit, prepare
+from tieout.core.preflight import Lookup, audit, prepare
 from tieout.core.replay import (
     Base,
     Evidence,
@@ -516,12 +516,18 @@ def test_reconcile_rejects_mixed_live_snapshots_omitting_demo_competitor(tmp_pat
         with pytest.raises(ReplayError, match="^CHECK_C$") as err:
             run_phase2(old2, left2, new1, right1, s1)
         assert err.value.exit_code == 4
+        old1_b, new1_b = bind_query(old1), bind_query(new1)
+        old2_b, new2_b = bind_query(old2), bind_query(new2)
         mixed = Evidence(e1.bases, e2.old, e1.new, e1.retained)
-        for ev_arg, bound, qs in ((mixed, None, (old1, new1)), (mixed, snap1, (old1, new1)), (mixed, None, (old2, new1)), (e2, snap1, (old1, new1)), (e2, snap1, (old2, new2))):
+        for ev_arg, bound, qs in (
+            (mixed, None, (old1_b, new1_b)), (mixed, snap1, (old1_b, new1_b)),
+            (mixed, None, (old2_b, new1_b)), (e2, snap1, (old1_b, new1_b)),
+            (e2, snap1, (old2_b, new2_b)), (mixed, snap1, (old1, new1)),
+        ):
             with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                 core.reconcile(s1, ev_arg, queries=qs, snap=bound)
             assert err.value.exit_code == 4
-        rec2 = core.reconcile(s2, e2, queries=(old2, new2), snap=snap2)
+        rec2 = core.reconcile(s2, e2, queries=(old2_b, new2_b), snap=snap2)
         with pytest.raises(ReplayError, match="^CHECK_C$") as err:
             core.reconcile_evidence(s1, rec2.facts, "", rec2.partitions, (old2, new1))
         assert err.value.exit_code == 4
@@ -568,8 +574,14 @@ def test_reconcile_rejects_mixed_live_parquet_snapshots(case):
         e1, e2 = run_phase2(old1, left1, new1, right1, s1), run_phase2(old2, left2, new2, right2, s2)
         assert len(e1.old.stages[0].operation.partitions[1]) == 2
         assert len(e2.old.stages[0].operation.partitions[1]) == 1
+        old1_b, new1_b = bind_query(old1), bind_query(new1)
+        old2_b, new2_b = bind_query(old2), bind_query(new2)
         mixed = Evidence(e1.bases, e2.old, e1.new, e1.retained)
-        for ev_arg, bound, qs in ((mixed, None, (old1, new1)), (mixed, snap1, (old1, new1)), (mixed, None, (old2, new1)), (e2, snap1, (old1, new1)), (e2, snap1, (old2, new2))):
+        for ev_arg, bound, qs in (
+            (mixed, None, (old1_b, new1_b)), (mixed, snap1, (old1_b, new1_b)),
+            (mixed, None, (old2_b, new1_b)), (e2, snap1, (old1_b, new1_b)),
+            (e2, snap1, (old2_b, new2_b)), (mixed, snap1, (old1, new1)),
+        ):
             with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                 core.reconcile(s1, ev_arg, queries=qs, snap=bound)
             assert err.value.exit_code == 4
@@ -657,26 +669,24 @@ def test_reconcile_rejects_same_snapshot_query_substitution(tmp_path, mode, monk
                 with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                     check_c(bad_trace, s1.changed_facts, s1.scale, query=new)
                 assert err.value.exit_code == 4
+        old_b, new_b, alt_b = bind_query(old), bind_query(new), bind_query(alt_q)
         for bound in (None, snap):
-            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                core.reconcile(s1, mixed, snap=bound, queries=(old, new))
-            assert err.value.exit_code == 4
+            for qs in ((old_b, new_b), (old, new)):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    core.reconcile(s1, mixed, snap=bound, queries=qs)
+                assert err.value.exit_code == 4
         if mode == "substitute_old":
-            old_b, new_b = bind_query(old), bind_query(new)
-            # Omitting queries cannot silently restore evidence-derived verification.
+            # Omitting queries or passing mutable Query objects cannot bypass immutable query bindings.
             with pytest.raises(TypeError):
                 core.reconcile(s1, mixed, snap=snap)
             with pytest.raises(TypeError):
                 core.reconcile(s1, mixed)
             for ev_arg in (mixed, e1):
-                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                    core.reconcile(s1, ev_arg, snap=snap, queries=None)
-                assert err.value.exit_code == 4
-            rec1 = core.reconcile(s1, e1, snap=snap, queries=(old, new))
-            assert core.reconcile(s1, e1, snap=snap, queries=(old_b, new_b)) == rec1
-            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                core.reconcile(s1, mixed, snap=snap, queries=(old_b, new_b))
-            assert err.value.exit_code == 4
+                for bad_qs in (None, (old, new), (old, new_b), (old_b, new)):
+                    with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                        core.reconcile(s1, ev_arg, snap=snap, queries=bad_qs)
+                    assert err.value.exit_code == 4
+            rec1 = core.reconcile(s1, e1, snap=snap, queries=(old_b, new_b))
             forged_bindings = (
                 old_b._replace(meta=(alt_q.sql, *old_b.meta[1:])),
                 old_b._replace(state=()),
@@ -689,7 +699,7 @@ def test_reconcile_rejects_same_snapshot_query_substitution(tmp_path, mode, monk
                 with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                     core.reconcile(s1, e1, snap=snap, queries=(bad_b, new_b))
                 assert err.value.exit_code == 4
-            for bad_queries in ((alt_q, new), (old, old), (new, old), (old,)):
+            for bad_queries in ((alt_b, new_b), (old_b, old_b), (new_b, old_b), (old_b,)):
                 with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                     core.reconcile(s1, e1, snap=snap, queries=bad_queries)
                 assert err.value.exit_code == 4
@@ -743,13 +753,16 @@ def test_reconcile_rejects_same_snapshot_parquet_query_substitution(case, monkey
         assert len(e1.old.stages[0].operation.partitions[1]) == 2
         assert len(e_alt.old.stages[0].operation.partitions[1]) == 1
         check_b(e_alt.old, s1.old_contributions, s1.changed_facts)
+        old_b, new_b = bind_query(old), bind_query(new)
         mixed = Evidence(e1.bases, e_alt.old, e1.new, e1.retained)
-        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-            check_c(e_alt.old, s1.changed_facts, s1.scale, query=old)
-        assert err.value.exit_code == 4
-        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-            core.reconcile(s1, mixed, snap=snap, queries=(old, new))
-        assert err.value.exit_code == 4
+        for query_arg in (old, old_b):
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                check_c(e_alt.old, s1.changed_facts, s1.scale, query=query_arg)
+            assert err.value.exit_code == 4
+        for qs in ((old_b, new_b), (old, new)):
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s1, mixed, snap=snap, queries=qs)
+            assert err.value.exit_code == 4
 
     def swap_query(old, left, new, right, summary, limit):
         e1 = run_phase2(old, left, new, right, summary, limit)
@@ -863,21 +876,28 @@ def test_check_c_and_cli_reject_in_place_query_and_snapshot_mutations(tmp_path, 
         s1 = run_phase1(old, left, new, right)
         mixed, bad_trace, mutated_q = mutate_in_place(old, left, new, right, s1, 5_000_000)
         expected_b = old_b if mutated_q is old else new_b
-        # Bound verification rejects every in-place mutation of Query or Snapshot.tables.
+        # Both construction-time query bindings and pre-captured QueryBinding reject every mutation,
+        # including simultaneous SQL + metadata updates on the original Query object.
         with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-            check_c(bad_trace, s1.changed_facts, s1.scale, query=expected_b)
+            bind_query(mutated_q)
         assert err.value.exit_code == 4
-        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-            core.reconcile(s1, mixed, queries=(old_b, new_b), snap=snap)
-        assert err.value.exit_code == 4
-        if mode not in ("cte_filter_and_sql_in_place", "join_and_sql_in_place", "snap_table_columns_in_place"):
-            # Even without a pre-captured QueryBinding, re-parsing the original SQL rejects the mutation.
-            for kwargs in ({}, {"query": mutated_q}):
-                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                    check_c(bad_trace, s1.changed_facts, s1.scale, **kwargs)
-                assert err.value.exit_code == 4
+        for kwargs in ({}, {"query": mutated_q}, {"query": expected_b}):
             with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                core.reconcile(s1, mixed, queries=(old, new), snap=snap)
+                check_c(bad_trace, s1.changed_facts, s1.scale, **kwargs)
+            assert err.value.exit_code == 4
+        for qs in ((old_b, new_b), (old, new)):
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s1, mixed, queries=qs, snap=snap)
+            assert err.value.exit_code == 4
+        if mode in ("join_and_sql_in_place", "cte_filter_and_sql_in_place"):
+            # Even constructing a forged uninitialized Query clone cannot bypass construction bindings.
+            forged = Query.__new__(Query)
+            forged.__dict__.update(mutated_q.__dict__)
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                bind_query(forged)
+            assert err.value.exit_code == 4
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                check_c(bad_trace._replace(query=forged), s1.changed_facts, s1.scale)
             assert err.value.exit_code == 4
 
     def cli_mutate(old, left, new, right, summary, limit):
@@ -936,17 +956,15 @@ def test_check_c_and_cli_reject_parquet_in_place_mutations(case, mode, monkeypat
         s1 = run_phase1(old, left, new, right)
         mixed, bad_trace = mutate_in_place(old, left, new, right, s1, 5_000_000)
         with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-            check_c(bad_trace, s1.changed_facts, s1.scale, query=new_b)
+            bind_query(new)
         assert err.value.exit_code == 4
-        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-            core.reconcile(s1, mixed, queries=(old_b, new_b), snap=snap)
-        assert err.value.exit_code == 4
-        if mode == "cte_filter_in_place":
+        for kwargs in ({}, {"query": new}, {"query": new_b}):
             with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                check_c(bad_trace, s1.changed_facts, s1.scale)
+                check_c(bad_trace, s1.changed_facts, s1.scale, **kwargs)
             assert err.value.exit_code == 4
+        for qs in ((old_b, new_b), (old, new)):
             with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                core.reconcile(s1, mixed, queries=(old, new), snap=snap)
+                core.reconcile(s1, mixed, queries=qs, snap=snap)
             assert err.value.exit_code == 4
 
     def cli_mutate(old, left, new, right, summary, limit):
@@ -1199,7 +1217,7 @@ def test_check_c_shared_lookup_occurrences(case, kind, mode, monkeypatch, capsys
             assert [b.values["aid"] for b in e.bases[relation]] == [88, 91]
             check_c(e.old, s.changed_facts, s.scale)
             check_c(e.new, s.changed_facts, s.scale)
-            core.reconcile(s, e, queries=(e.old.query, e.new.query))
+            core.reconcile(s, e, queries=(bind_query(e.old.query), bind_query(e.new.query)))
         run = case.cli(*flags, out=case.out)
         assert run.returncode == 1 and not run.stderr and "Check C: passed\n" in run.stdout and case.out.exists()
         return
@@ -1289,6 +1307,70 @@ def test_check_c_rejects_closed_snapshot_and_budget_limit(case, monkeypatch, cap
          "--by", "region", "--measure", "revenue", "--out", str(case.out)],
         case.out, close_snapshot,
     )
+
+
+@pytest.mark.parametrize("kind", ["duckdb", "parquet"])
+def test_check_c_rejects_malformed_lookup_metadata_with_replay_error(case, kind):
+    relation, files = "addresses", ()
+    if kind == "parquet":
+        path = case.root / "addresses.parquet"
+        with connect(str(case.db), read_only=True) as db:
+            db.sql("SELECT * FROM addresses ORDER BY priority").write_parquet(str(path))
+        relation = "parquet_addresses"
+        files = (f"{relation}={path}",)
+    new = JOIN.format("").replace("addresses", relation)
+    with reconstructed(case, SIMPLE, new, *files) as (s, e):
+        valid_lookup = e.new.stages[0].operation.lookup
+        malformed_cases = [
+            [valid_lookup._replace(key=valid_lookup.key._replace(name=None))],
+            [valid_lookup._replace(key=valid_lookup.key._replace(name=["customer"]))],
+            [valid_lookup._replace(key=valid_lookup.key._replace(name=123))],
+            [valid_lookup._replace(key=valid_lookup.key._replace(name="bad-col"))],
+            [valid_lookup._replace(key=valid_lookup.key._replace(name="missing"))],
+            [valid_lookup._replace(key=tuple(valid_lookup.key))],
+            [valid_lookup._replace(fact_key=valid_lookup.fact_key._replace(name=None))],
+            [valid_lookup._replace(fact_key=valid_lookup.fact_key._replace(name=["customer"]))],
+            [valid_lookup._replace(fact_key=valid_lookup.fact_key._replace(name="missing"))],
+            [valid_lookup._replace(fact_key=tuple(valid_lookup.fact_key))],
+            [valid_lookup._replace(relation=[relation])],
+            [valid_lookup._replace(relation=None)],
+            [valid_lookup._replace(relation=123)],
+            [valid_lookup._replace(relation="bad-rel")],
+            [valid_lookup._replace(relation="missing")],
+            [None],
+            [tuple(valid_lookup)],
+            relation,
+            b"addresses",
+            123,
+        ]
+        for trace in (e.old, e.new):
+            for bad_lookups in malformed_cases:
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    check_c(trace, s.changed_facts, s.scale, lookups=bad_lookups)
+                assert err.value.exit_code == 4
+            for bad_scale in (-1, 39, True, "2"):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    check_c(trace, s.changed_facts, bad_scale)
+                assert err.value.exit_code == 4
+            for bad_changed in (None, [10], {True}):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    check_c(trace, bad_changed, s.scale)
+                assert err.value.exit_code == 4
+
+        class LookupSub(Lookup):
+            pass
+
+        class ColumnSub(Column):
+            pass
+
+        for bad_sub in (
+            [LookupSub(*valid_lookup)],
+            [valid_lookup._replace(key=ColumnSub(*valid_lookup.key))],
+            [valid_lookup._replace(fact_key=ColumnSub(*valid_lookup.fact_key))],
+        ):
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                check_c(e.new, s.changed_facts, s.scale, lookups=bad_sub)
+            assert err.value.exit_code == 4
 
 
 @pytest.mark.parametrize("corruption", ["extra_binding", "duplicate_fact_witness", "wrong_relation"])

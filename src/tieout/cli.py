@@ -60,7 +60,7 @@ def main() -> int:
                 return 4
             summary: Phase1Summary | None = None
             failure = None
-            result = evidence = None
+            result = None
             if not any(t.harmful and t.affected for t in ties):
                 summary = run_phase1(old, left, new, right)
                 try:
@@ -68,8 +68,8 @@ def main() -> int:
                     result = rec.reconcile(summary, evidence, args.unit or "", queries=bindings, limit=args.evidence_budget, snap=snap)
                 except ReplayError as error:
                     failure = error
-        if result is not None and summary is not None and evidence is not None and args.out is not None:
-            rec.write_artifact(local(args.out, True), evidence.old.query, evidence.new.query, summary, result, ties, fingerprints, args)
+        if result is not None and summary is not None and args.out is not None:
+            rec.write_artifact(local(args.out, True), old, new, summary, result, ties, fingerprints, args)
         for tie in ties:
             if tie.harmful:
                 print(tie.diagnostic())
