@@ -15,8 +15,17 @@ from tieout.core import reconcile as core
 from tieout.core.frontend import Query
 from tieout.core.phase1 import format_summary, run_phase1
 from tieout.core.preflight import audit, prepare
-from tieout.core.replay import Base, Evidence, ReplayError, check_b, check_c, run_phase2
-from tieout.core.snapshot import connect, snapshot
+from tieout.core.replay import (
+    Base,
+    Evidence,
+    QueryBinding,
+    ReplayError,
+    bind_query,
+    check_b,
+    check_c,
+    run_phase2,
+)
+from tieout.core.snapshot import Table, connect, snapshot
 from tieout.example import refactor
 
 PASSED = b"Check B: passed\nCheck C: passed\n"
@@ -508,11 +517,11 @@ def test_reconcile_rejects_mixed_live_snapshots_omitting_demo_competitor(tmp_pat
             run_phase2(old2, left2, new1, right1, s1)
         assert err.value.exit_code == 4
         mixed = Evidence(e1.bases, e2.old, e1.new, e1.retained)
-        for ev_arg, bound in ((mixed, None), (mixed, snap1), (e2, snap1)):
+        for ev_arg, bound, qs in ((mixed, None, (old1, new1)), (mixed, snap1, (old1, new1)), (mixed, None, (old2, new1)), (e2, snap1, (old1, new1)), (e2, snap1, (old2, new2))):
             with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                core.reconcile(s1, ev_arg, snap=bound)
+                core.reconcile(s1, ev_arg, queries=qs, snap=bound)
             assert err.value.exit_code == 4
-        rec2 = core.reconcile(s2, e2, snap=snap2)
+        rec2 = core.reconcile(s2, e2, queries=(old2, new2), snap=snap2)
         with pytest.raises(ReplayError, match="^CHECK_C$") as err:
             core.reconcile_evidence(s1, rec2.facts, "", rec2.partitions, (old2, new1))
         assert err.value.exit_code == 4
@@ -560,9 +569,9 @@ def test_reconcile_rejects_mixed_live_parquet_snapshots(case):
         assert len(e1.old.stages[0].operation.partitions[1]) == 2
         assert len(e2.old.stages[0].operation.partitions[1]) == 1
         mixed = Evidence(e1.bases, e2.old, e1.new, e1.retained)
-        for ev_arg, bound in ((mixed, None), (mixed, snap1), (e2, snap1)):
+        for ev_arg, bound, qs in ((mixed, None, (old1, new1)), (mixed, snap1, (old1, new1)), (mixed, None, (old2, new1)), (e2, snap1, (old1, new1)), (e2, snap1, (old2, new2))):
             with pytest.raises(ReplayError, match="^CHECK_C$") as err:
-                core.reconcile(s1, ev_arg, snap=bound)
+                core.reconcile(s1, ev_arg, queries=qs, snap=bound)
             assert err.value.exit_code == 4
         with pytest.raises(ReplayError, match="^CHECK_C$") as err:
             run_phase2(old2, left2, new1, right1, s1)
@@ -653,7 +662,33 @@ def test_reconcile_rejects_same_snapshot_query_substitution(tmp_path, mode, monk
                 core.reconcile(s1, mixed, snap=bound, queries=(old, new))
             assert err.value.exit_code == 4
         if mode == "substitute_old":
+            old_b, new_b = bind_query(old), bind_query(new)
+            # Omitting queries cannot silently restore evidence-derived verification.
+            with pytest.raises(TypeError):
+                core.reconcile(s1, mixed, snap=snap)
+            with pytest.raises(TypeError):
+                core.reconcile(s1, mixed)
+            for ev_arg in (mixed, e1):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    core.reconcile(s1, ev_arg, snap=snap, queries=None)
+                assert err.value.exit_code == 4
             rec1 = core.reconcile(s1, e1, snap=snap, queries=(old, new))
+            assert core.reconcile(s1, e1, snap=snap, queries=(old_b, new_b)) == rec1
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s1, mixed, snap=snap, queries=(old_b, new_b))
+            assert err.value.exit_code == 4
+            forged_bindings = (
+                old_b._replace(meta=(alt_q.sql, *old_b.meta[1:])),
+                old_b._replace(state=()),
+                QueryBinding(snap, ("bad",), ()),
+            )
+            for bad_b in forged_bindings:
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    check_c(e1.old, s1.changed_facts, s1.scale, query=bad_b)
+                assert err.value.exit_code == 4
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    core.reconcile(s1, e1, snap=snap, queries=(bad_b, new_b))
+                assert err.value.exit_code == 4
             for bad_queries in ((alt_q, new), (old, old), (new, old), (old,)):
                 with pytest.raises(ReplayError, match="^CHECK_C$") as err:
                     core.reconcile(s1, e1, snap=snap, queries=bad_queries)
@@ -728,6 +763,201 @@ def test_reconcile_rejects_same_snapshot_parquet_query_substitution(case, monkey
          "--by", "region", "--measure", "revenue", "--out", str(case.out),
          "--parquet", f"parquet_addresses={path}"],
         case.out, swap_query,
+    )
+
+
+@pytest.mark.parametrize("mode", [
+    "cte_filter_in_place", "cte_filter_and_sql_in_place",
+    "join_and_order_in_place", "join_and_sql_in_place",
+    "dedupe_order_in_place", "root_filter_in_place", "qualify_in_place",
+    "snap_table_sql_in_place", "snap_table_columns_in_place",
+])
+def test_check_c_and_cli_reject_in_place_query_and_snapshot_mutations(tmp_path, mode, monkeypatch, capsys):
+    demo = tmp_path / "demo"
+    refactor(str(demo))
+    fact_only = demo / "fact_only.sql"
+    fact_only.write_text("SELECT status AS region, SUM(amount) AS revenue FROM orders GROUP BY status\n")
+    if mode in ("join_and_order_in_place", "join_and_sql_in_place"):
+        with connect(str(demo / "snap.duckdb")) as db:
+            db.execute("""
+                ALTER TABLE addresses ADD COLUMN customer_xx INTEGER;
+                UPDATE addresses SET customer_xx = CASE WHEN address_id = 91 THEN 99 ELSE customer_id END;
+            """)
+        old_path, new_path = demo / "old.sql", fact_only
+    else:
+        old_path, new_path = demo / "old.sql", demo / "new.sql"
+    review = demo / "review.duckdb"
+    args = Namespace(
+        sql=[str(old_path), str(new_path)], db=str(demo / "snap.duckdb"), fact="orders.order_id",
+        by="region", measure="revenue", out=None, unit=None, parquet=[], threads=None,
+        evidence_budget=5_000_000,
+    )
+
+    def mutate_in_place(old, left, new, right, summary, limit):
+        e1 = run_phase2(old, left, new, right, summary, limit)
+        if mode in ("cte_filter_in_place", "cte_filter_and_sql_in_place"):
+            # Equal-length alternate predicate: attributes a false filter rejection to address 88.
+            alt_sql = new.sql.replace("is_current = TRUE", "address_id !=  88")
+            assert len(alt_sql) == len(new.sql)
+            alt_new = Query(alt_sql, "new", new.snap, args)
+            assert alt_new.sources == new.sources
+            alt_right = prepare(alt_new)
+            assert run_phase1(old, left, alt_new, alt_right) == summary
+            e_alt = run_phase2(old, left, alt_new, alt_right, summary, limit)
+            span, = alt_new.filters["picked"]
+            addr88 = next(b for b in e_alt.new.stages[0].operation.candidates if b.business == {"address_id": 88})
+            assert addr88.filters[span] is False
+            new.filters["picked"].clear()
+            new.filters["picked"].update(alt_new.filters["picked"])
+            if mode == "cte_filter_and_sql_in_place":
+                new.inputs["picked"] = alt_new.inputs["picked"]
+                new.sql = alt_sql
+            rebound = e_alt.new._replace(query=new)
+            assert rebound.query is new
+            check_b(rebound, summary.new_contributions, summary.changed_facts)
+            return Evidence(e1.bases, e1.old, rebound, e1.retained), rebound, new
+        if mode in ("join_and_order_in_place", "join_and_sql_in_place"):
+            alt_sql = old.sql.replace("PARTITION BY customer_id", "PARTITION BY customer_xx").replace("a.customer_id", "a.customer_xx")
+            alt_old = Query(alt_sql, "old", old.snap, args)
+            assert alt_old.sources == old.sources
+            alt_left = prepare(alt_old)
+            assert run_phase1(alt_old, alt_left, new, right) == summary
+            e_alt = run_phase2(alt_old, alt_left, new, right, summary, limit)
+            assert [b.business["address_id"] for b in e_alt.old.stages[0].operation.partitions[1]] == [88]
+            old.joins.clear()
+            old.joins.update(alt_old.joins)
+            old.orders.clear()
+            old.orders.update(alt_old.orders)
+            if mode == "join_and_sql_in_place":
+                old.sql = alt_sql
+            rebound = e_alt.old._replace(query=old)
+            assert rebound.query is old
+            check_b(rebound, summary.old_contributions, summary.changed_facts)
+            return Evidence(e1.bases, rebound, e1.new, e1.retained), rebound, old
+        if mode == "dedupe_order_in_place":
+            col, direction, nulls = old.orders["picked"][0]
+            old.orders["picked"][0] = (col, "asc" if direction == "desc" else "desc", nulls)
+            return e1, e1.old, old
+        if mode == "root_filter_in_place":
+            span, pred = next(iter(new.filters[""].items()))
+            alt_pred = pred._replace(test="!= 'cancelled'")
+            new.filters[""][span] = alt_pred
+            new.predicates[0] = alt_pred
+            return e1, e1.new, new
+        if mode == "qualify_in_place":
+            qspan = old.qualifies["picked"]
+            old.qualifies["picked"] = qspan._replace(line=True)
+            return e1, e1.old, old
+        if mode == "snap_table_sql_in_place":
+            t = old.snap.tables["addresses"]
+            old.snap.tables["addresses"] = Table('(SELECT * FROM "snap".main."addresses")', t.columns, t.identity, t.filename, t.kind)
+            return e1, e1.old, old
+        old.snap.tables["addresses"].columns["extra_col"] = "VARCHAR"
+        return e1, e1.old, old
+
+    with snapshot(args) as snap:
+        old = Query(old_path.read_text(), "old", snap, args)
+        new = Query(new_path.read_text(), "new", snap, args)
+        old_b, new_b = bind_query(old), bind_query(new)
+        left, right = prepare(old), prepare(new)
+        s1 = run_phase1(old, left, new, right)
+        mixed, bad_trace, mutated_q = mutate_in_place(old, left, new, right, s1, 5_000_000)
+        expected_b = old_b if mutated_q is old else new_b
+        # Bound verification rejects every in-place mutation of Query or Snapshot.tables.
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            check_c(bad_trace, s1.changed_facts, s1.scale, query=expected_b)
+        assert err.value.exit_code == 4
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            core.reconcile(s1, mixed, queries=(old_b, new_b), snap=snap)
+        assert err.value.exit_code == 4
+        if mode not in ("cte_filter_and_sql_in_place", "join_and_sql_in_place", "snap_table_columns_in_place"):
+            # Even without a pre-captured QueryBinding, re-parsing the original SQL rejects the mutation.
+            for kwargs in ({}, {"query": mutated_q}):
+                with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                    check_c(bad_trace, s1.changed_facts, s1.scale, **kwargs)
+                assert err.value.exit_code == 4
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s1, mixed, queries=(old, new), snap=snap)
+            assert err.value.exit_code == 4
+
+    def cli_mutate(old, left, new, right, summary, limit):
+        return mutate_in_place(old, left, new, right, summary, limit)[0]
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(old_path), str(new_path), "--db", str(demo / "snap.duckdb"),
+         "--fact", "orders.order_id", "--by", "region", "--measure", "revenue", "--out", str(review)],
+        review, cli_mutate,
+    )
+
+
+@pytest.mark.parametrize("mode", ["cte_filter_in_place", "cte_filter_and_sql_in_place", "snap_table_columns_in_place"])
+def test_check_c_and_cli_reject_parquet_in_place_mutations(case, mode, monkeypatch, capsys):
+    path = case.root / "addresses.parquet"
+    case.execute("insert into addresses values (1, 'X', NULL, 3, 6.00)")
+    with connect(str(case.db), read_only=True) as db:
+        db.sql("SELECT * FROM addresses ORDER BY priority").write_parquet(str(path))
+    new_sql = ("with d as (select * from parquet_addresses where priority != 3 "
+               "qualify row_number() over (partition by customer order by priority asc) = 1) "
+               "select d.label as region, sum(o.amount) as revenue from orders o "
+               "left join d on o.customer = d.customer group by d.label")
+    alt_sql = new_sql.replace("priority != 3", "priority != 2")
+    assert len(alt_sql) == len(new_sql)
+    case.queries(SIMPLE, new_sql)
+    args = case.args(f"parquet_addresses={path}")
+    args.out = None
+
+    def mutate_in_place(old, left, new, right, summary, limit):
+        e1 = run_phase2(old, left, new, right, summary, limit)
+        if mode == "snap_table_columns_in_place":
+            new.snap.tables["parquet_addresses"].columns["extra_col"] = "VARCHAR"
+            return e1, e1.new
+        alt_new = Query(alt_sql, "new", new.snap, args)
+        assert alt_new.sources == new.sources
+        alt_right = prepare(alt_new)
+        assert run_phase1(old, left, alt_new, alt_right) == summary
+        e_alt = run_phase2(old, left, alt_new, alt_right, summary, limit)
+        span, = alt_new.filters["d"]
+        row2 = next(b for b in e_alt.new.stages[0].operation.candidates if b.values["priority"] == 2)
+        assert row2.filters[span] is False
+        new.filters["d"].clear()
+        new.filters["d"].update(alt_new.filters["d"])
+        if mode == "cte_filter_and_sql_in_place":
+            new.inputs["d"] = alt_new.inputs["d"]
+            new.sql = alt_sql
+        rebound = e_alt.new._replace(query=new)
+        check_b(rebound, summary.new_contributions, summary.changed_facts)
+        return Evidence(e1.bases, e1.old, rebound, e1.retained), rebound
+
+    with snapshot(args) as snap:
+        old, new = Query(SIMPLE, "old", snap, args), Query(new_sql, "new", snap, args)
+        old_b, new_b = bind_query(old), bind_query(new)
+        left, right = prepare(old), prepare(new)
+        s1 = run_phase1(old, left, new, right)
+        mixed, bad_trace = mutate_in_place(old, left, new, right, s1, 5_000_000)
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            check_c(bad_trace, s1.changed_facts, s1.scale, query=new_b)
+        assert err.value.exit_code == 4
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            core.reconcile(s1, mixed, queries=(old_b, new_b), snap=snap)
+        assert err.value.exit_code == 4
+        if mode == "cte_filter_in_place":
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                check_c(bad_trace, s1.changed_facts, s1.scale)
+            assert err.value.exit_code == 4
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s1, mixed, queries=(old, new), snap=snap)
+            assert err.value.exit_code == 4
+
+    def cli_mutate(old, left, new, right, summary, limit):
+        return mutate_in_place(old, left, new, right, summary, limit)[0]
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", "orders.id",
+         "--by", "region", "--measure", "revenue", "--out", str(case.out),
+         "--parquet", f"parquet_addresses={path}"],
+        case.out, cli_mutate,
     )
 
 
@@ -969,7 +1199,7 @@ def test_check_c_shared_lookup_occurrences(case, kind, mode, monkeypatch, capsys
             assert [b.values["aid"] for b in e.bases[relation]] == [88, 91]
             check_c(e.old, s.changed_facts, s.scale)
             check_c(e.new, s.changed_facts, s.scale)
-            core.reconcile(s, e)
+            core.reconcile(s, e, queries=(e.old.query, e.new.query))
         run = case.cli(*flags, out=case.out)
         assert run.returncode == 1 and not run.stderr and "Check C: passed\n" in run.stdout and case.out.exists()
         return

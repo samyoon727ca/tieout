@@ -40,6 +40,7 @@ class Query:
     def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace):
         self.sql, self.side, self.snap = sql, side, snap
         self.fact, self.fact_key = args.fact.lower().split(".")
+        self.by, self.measure_name = args.by.lower(), args.measure.lower()
         self.keywords = dict(snap.db.execute("SELECT keyword_name, keyword_category FROM duckdb_keywords()").fetchall())
         self.alias_id = rf"(?!(?:{'|'.join(k for k, c in self.keywords.items() if c in ('reserved','type_function'))}) )({ID}) "
         self.sources: list[Source] = []

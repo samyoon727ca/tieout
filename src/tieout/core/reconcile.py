@@ -13,10 +13,11 @@ from typing import Any, NamedTuple
 
 import duckdb
 
+from . import replay
 from .frontend import Query, Source, source_location
 from .phase1 import ABSENT, Phase1Summary, State, format_amount, to_units
 from .preflight import Identity, Tie
-from .replay import Base, Dimension, Evidence, Test, Trace, check_c, query_lookups
+from .replay import Base, Dimension, Evidence, QueryBinding, Test, Trace, check_c
 from .replay import ReplayError as ReconcileError
 from .snapshot import NAME, VERSIONS, Snapshot, connect, local
 
@@ -259,15 +260,14 @@ def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], p
         raise ReconcileError("INCOMPLETE_EVIDENCE") from error
 def check_coverage(summary: Phase1Summary, facts: dict[int, FactEvidence], partitions: tuple[Events, ...], queries: tuple[Query, Query] | None = None) -> None:
     require(facts == checked_facts(summary, {f: e.payload for f, e in facts.items()}, partitions, queries))
-def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "", limit: int | None = None, snap: Snapshot | None = None, queries: tuple[Query, Query] | None = None) -> Reconciliation:
+def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "", *, queries: tuple[Query | QueryBinding, Query | QueryBinding], limit: int | None = None, snap: Snapshot | None = None) -> Reconciliation:
     partitions: list[Events] = []
-    require(type(evidence) is Evidence and type(evidence.old) is Trace and type(evidence.new) is Trace and (queries is None or (type(queries) is tuple and len(queries) == 2)), "CHECK_C")
-    old_q, new_q = (evidence.old.query, evidence.new.query) if queries is None else queries
-    target = old_q.snap if snap is None and type(old_q) is Query else snap
-    require(type(old_q) is Query and type(new_q) is Query and evidence.old.query is old_q and evidence.new.query is new_q and type(target) is Snapshot and old_q.snap is target and new_q.snap is target and old_q.side == "old" and new_q.side == "new" and (old_q.fact, old_q.fact_key) == (new_q.fact, new_q.fact_key), "CHECK_C")
-    lookups = query_lookups(old_q) + query_lookups(new_q)
-    for trace, expected in ((evidence.old, old_q), (evidence.new, new_q)):
-        check_c(trace, summary.changed_facts, summary.scale, lookups=lookups, limit=limit, snap=target, query=expected)
+    require(type(evidence) is Evidence and type(evidence.old) is Trace and type(evidence.new) is Trace and type(queries) is tuple and len(queries) == 2, "CHECK_C")
+    old_q, new_q = (replay.resolve_query(q, snap) for q in queries)
+    require(old_q.snap is new_q.snap and (old_q.side, new_q.side) == ("old", "new") and (old_q.fact, old_q.fact_key, old_q.by, old_q.measure_name) == (new_q.fact, new_q.fact_key, new_q.by, new_q.measure_name), "CHECK_C")
+    lookups = replay.query_lookups(old_q) + replay.query_lookups(new_q)
+    for trace, expected in ((evidence.old, queries[0]), (evidence.new, queries[1])):
+        check_c(trace, summary.changed_facts, summary.scale, lookups=lookups, limit=limit, snap=old_q.snap, query=expected)
     left, right = observe(evidence.old, partitions), observe(evidence.new, partitions)
     facts = checked_facts(summary, {f: {"old": left[f], "new": right[f]} for f in left}, tuple(partitions), (old_q, new_q))
     return group_facts(summary, facts, unit, tuple(partitions))

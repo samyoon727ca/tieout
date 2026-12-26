@@ -1,6 +1,7 @@
 """Reconstruct changed facts from physical rows, independently of the SQL rewrite."""
 import operator
 import re
+from argparse import Namespace
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -50,17 +51,9 @@ def temporal(expr: str) -> str:
 
 
 def _projection(q: Query, name: str, table: Table) -> tuple[dict[str, str], list[str]]:
-    cols: dict[str, str] = {}
-    for col, dtype in table.columns.items():
-        if not re.fullmatch(NAME, col):
-            continue
-        if dtype in INTEGER or dtype in ("VARCHAR", "BOOLEAN") or re.fullmatch(DECIMAL, dtype):
-            cols[col] = f'"{col}"'
-        elif re.fullmatch(r"DATE|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", dtype):
-            cols[col] = temporal(f'"{col}"')
-    business = [] if table.kind == "parquet" else [k for k, in q.snap.db.execute(
-        "SELECT unnest(constraint_column_names) FROM duckdb_constraints() "
-        "WHERE database_name='snap' AND schema_name='main' AND constraint_type='PRIMARY KEY' AND lower(table_name)=?", [name]).fetchall()]
+    cols = {c: f'"{c}"' if t in INTEGER or t in ("VARCHAR", "BOOLEAN") or re.fullmatch(DECIMAL, t) else temporal(f'"{c}"')
+            for c, t in table.columns.items() if re.fullmatch(NAME, c) and (t in INTEGER or t in ("VARCHAR", "BOOLEAN") or re.fullmatch(DECIMAL, t) or re.fullmatch(r"DATE|TIMESTAMP(_[MN]?S| WITH TIME ZONE)?", t))}
+    business = [] if table.kind == "parquet" else [k for k, in q.snap.db.execute("SELECT unnest(constraint_column_names) FROM duckdb_constraints() WHERE database_name='snap' AND schema_name='main' AND constraint_type='PRIMARY KEY' AND lower(table_name)=?", [name]).fetchall()]
     for key in business:
         cols.setdefault(key.lower(), '"' + key.replace('"', '""') + ('"' if table.columns[key.lower()] in INTEGER else '"::VARCHAR'))
     return cols, business
@@ -201,10 +194,7 @@ RowID = tuple[int, Source, tuple[Identity | Source, ...]]
 
 
 def valid_source(source: object) -> bool:
-    return (type(source) is Source and type(source.side) is str and type(source.kind) is str
-            and all(type(x) is int and x >= 0 for x in source[2:]))
-
-
+    return type(source) is Source and type(source.side) is str and type(source.kind) is str and all(type(x) is int and x >= 0 for x in source[2:])
 def valid_row_id(key: object, tables: dict[str, Table]) -> bool:
     if type(key) is not tuple or len(key) != 3:
         return False
@@ -358,149 +348,142 @@ def check_b(trace: Trace, expected: dict[tuple[int, str | None], State], changed
         raise ReplayError("CHECK_B")
 
 
+class QueryBinding(NamedTuple):
+    snap: Snapshot
+    meta: tuple[str, str, str, str, str, str]
+    state: tuple[Any, ...]
+def _freeze(x: object) -> Any:
+    t = type(x)
+    if t is str or (t is Source and valid_source(x)):
+        return x
+    if isinstance(x, (list, tuple)) and t in (Column, Predicate, Table, list, tuple):
+        return t, tuple(_freeze(v) for v in x)
+    if t is dict and isinstance(x, dict):
+        return dict, tuple((_freeze(k), _freeze(v)) for k, v in x.items())
+    raise ReplayError("CHECK_C")
+def _valid_tables(tables: object) -> bool:
+    return type(tables) is dict and isinstance(tables, dict) and all(
+        type(n) is str and type(t) is Table and type(t.columns) is dict and type(t.kind) is str and t.kind in ("duckdb", "parquet")
+        and type(t.sql) is str and t.sql == f'"{("temp" if t.kind == "parquet" else "snap")}".main."{n}"' and type(t.identity) is str
+        and t.identity == ("file_row_number" if t.kind == "parquet" else "rowid") and type(t.filename) is str and (not t.filename if t.kind == "duckdb" else bool(t.filename))
+        and all(type(c) is str and type(dt) is str for c, dt in t.columns.items()) for n, t in tables.items())
+def bind_query(q: object) -> QueryBinding:
+    if type(q) is not Query:
+        raise ReplayError("CHECK_C")
+    try:
+        snap, meta = q.snap, (q.sql, q.side, q.fact, q.fact_key, q.by, q.measure_name)
+        require(type(snap) is Snapshot and _valid_tables(snap.tables) and type(q.sql) is str and type(q.side) is str and q.side in ("old", "new")
+                and all(type(x) is str and re.fullmatch(NAME, x) is not None for x in meta[2:]) and q.fact in snap.tables and q.fact_key in snap.tables[q.fact].columns)
+        return QueryBinding(snap, meta, tuple(_freeze(v) for v in (snap.tables, q.base, q.family, q.group, q.group_span, q.measure, q.measure_span, q.sources, q.scans, q.names, q.inputs, q.filters, q.qualifies, q.joins, q.orders, q.predicates)))
+    except (AttributeError, RecursionError) as error:
+        raise ReplayError("CHECK_C") from error
+def resolve_query(query: object, snap: Snapshot | None = None) -> Query:
+    b = query if type(query) is QueryBinding else bind_query(query)
+    require(type(b.snap) is Snapshot and (snap is None or b.snap is snap) and _valid_tables(b.snap.tables) and type(b.state) is tuple and bool(b.state)
+            and _same_value(_freeze(b.snap.tables), b.state[0]) and type(b.meta) is tuple and len(b.meta) == 6 and type(b.meta[0]) is str
+            and type(b.meta[1]) is str and b.meta[1] in ("old", "new") and all(type(x) is str and re.fullmatch(NAME, x) is not None for x in b.meta[2:]))
+    try:
+        fresh = Query(b.meta[0], b.meta[1], b.snap, Namespace(fact=f"{b.meta[2]}.{b.meta[3]}", by=b.meta[4], measure=b.meta[5]))
+    except (ValueError, duckdb.Error) as error:
+        raise ReplayError("CHECK_C") from error
+    require(_same_value(bind_query(fresh), b))
+    return fresh
 def query_lookups(q: Query) -> list[Lookup]:
-    return [Lookup(join, kind, fk, key, q.inputs.get(n := q.names[key.alias], (n, []))[0], "", q.qualifies.get(n))
-            for join, (kind, fk, key) in q.joins.items()]
-
-
+    return [Lookup(join, kind, fk, key, q.inputs.get(n := q.names[key.alias], (n, []))[0], "", q.qualifies.get(n)) for join, (kind, fk, key) in q.joins.items()]
 def _same_value(actual: object, expected: object) -> bool:
     if type(actual) is not type(expected):
         return False
     if isinstance(actual, tuple) and isinstance(expected, tuple):
         return len(actual) == len(expected) and all(_same_value(a, b) for a, b in zip(actual, expected, strict=True))
-    if isinstance(actual, Decimal) and isinstance(expected, Decimal):
-        return actual.as_tuple() == expected.as_tuple()
-    return bool(actual == expected)
-
-
-def _same_mapping(actual: object, expected: dict[str, Any]) -> bool:
-    return (type(actual) is dict and actual.keys() == expected.keys()
-            and all(type(k) is str and _same_value(v, expected[k]) for k, v in actual.items()))
-
-
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return len(actual) == len(expected) and {(type(k), k) for k in actual} == {(type(k), k) for k in expected} and all(_same_value(actual[k], expected[k]) for k in expected)
+    return actual.as_tuple() == expected.as_tuple() if isinstance(actual, Decimal) and isinstance(expected, Decimal) else bool(actual == expected)
 def _same_row(actual: object, expected: Row) -> bool:
     return (type(actual) is Row and _same_value((actual.fact, actual.stage, actual.parent), (expected.fact, expected.stage, expected.parent))
             and type(actual.bindings) is dict and _same_value(tuple(actual.bindings), tuple(expected.bindings))
-            and all(v is ev if isinstance(ev, Base) else _same_value(v, ev)
-                    for v, ev in zip(actual.bindings.values(), expected.bindings.values(), strict=True)))
-
-
+            and all(v is ev if isinstance(ev, Base) else _same_value(v, ev) for v, ev in zip(actual.bindings.values(), expected.bindings.values(), strict=True)))
 def _verify_snapshot_rows(q: Query, name: str, where_sql: str, params: list[Any], expected: list[Base], prefix: str = "") -> None:
     cap, table = len(expected), q.snap.tables[name]
     cols, business = _projection(q, name, table)
-    sql = f'{prefix} SELECT {table.identity}, {", ".join(cols.values())} FROM {table.sql} {where_sql} ORDER BY 1 LIMIT {min(cap + 1, 2**63 - 1)}'
-    cur, matched = q.snap.db.execute(sql, params), 0
+    cur, matched = q.snap.db.execute(f'{prefix} SELECT {table.identity}, {", ".join(cols.values())} FROM {table.sql} {where_sql} ORDER BY 1 LIMIT {min(cap + 1, 2**63 - 1)}', params), 0
     while batch := cur.fetchmany(min(2048, cap + 1 - matched)):
         require(matched + len(batch) <= cap)
         for physical, *values in batch:
             identity: Identity = (name, table.filename, physical) if table.kind == "parquet" else (name, physical)
             vals, base = dict(zip(cols, values, strict=True)), expected[matched]
-            require(type(base) is Base and _same_value(base.identity, identity)
-                    and _same_mapping(base.values, vals) and _same_mapping(base.business, {k: vals[k.lower()] for k in business}))
+            require(type(base) is Base and _same_value(base.identity, identity) and _same_value(base.values, vals) and _same_value(base.business, {k: vals[k.lower()] for k in business}))
             matched += 1
         del batch
     require(matched == cap)
-
-
 def _verify_candidates(q: Query, d: Lookup, roots: list[Row], candidates: list[Base], ids: list[str], lookups: Sequence[Lookup] | None) -> None:
     fact, table = q.snap.tables[q.fact], q.snap.tables[d.relation]
-    for base in candidates:
-        require(type(base) is Base and valid_identity(base.identity, d.relation, table)
-                and type(base.values) is dict and type(base.business) is dict
-                and type(base.filters) is dict and all(valid_source(s) and (v is None or type(v) is bool) for s, v in base.filters.items())
-                and type(base.ranks) is dict and all(valid_source(s) and type(v) is int and v >= 1 for s, v in base.ranks.items()))
-    require(all(a.identity[-1] < b.identity[-1] for a, b in pairwise(candidates)))
+    require(all(type(b) is Base and valid_identity(b.identity, d.relation, table) and type(b.values) is dict and type(b.business) is dict
+                and type(b.filters) is dict and all(valid_source(s) and (v is None or type(v) is bool) for s, v in b.filters.items())
+                and type(b.ranks) is dict and all(valid_source(s) and type(v) is int and v >= 1 for s, v in b.ranks.items()) for b in candidates)
+            and all(a.identity[-1] < b.identity[-1] for a, b in pairwise(candidates)))
     if not ids:
         require(not candidates)
         return
-    needed = {(type(v), v) for r in roots if (v := r.value(d.fact_key)) is not None}
-    needed_rows, extra_rows = list[Base](), list[Base]()
-    for base in candidates:
-        try:
-            in_needed = (val := base.values.get(d.key.name)) is not None and (type(val), val) in needed
-        except TypeError as error:
-            raise ReplayError("CHECK_C") from error
-        (needed_rows if in_needed else extra_rows).append(base)
-    fact_cte = f'WITH changed AS (SELECT "{d.fact_key.name}" FROM {fact.sql} WHERE "{q.fact_key}" IN (SELECT unnest(?::HUGEINT[])))'
-    _verify_snapshot_rows(q, d.relation, f'WHERE "{d.key.name}" IN (SELECT "{d.fact_key.name}" FROM changed)', [ids], needed_rows, fact_cte)
+    needed, parts = {(type(v), v) for r in roots if (v := r.value(d.fact_key)) is not None}, (list[Base](), list[Base]())
+    try:
+        for b in candidates:
+            parts[(val := b.values.get(d.key.name)) is None or (type(val), val) not in needed].append(b)
+    except TypeError as error:
+        raise ReplayError("CHECK_C") from error
+    cte = f'WITH changed AS (SELECT {{}} FROM {fact.sql} WHERE "{q.fact_key}" IN (SELECT unnest(?::HUGEINT[])))'
+    _verify_snapshot_rows(q, d.relation, f'WHERE "{d.key.name}" IN (SELECT "{d.fact_key.name}" FROM changed)', [ids], parts[0], cte.format(f'"{d.fact_key.name}"'))
     if lookups is not None:
-        rel_lookups = [item for item in lookups if item.relation == d.relation]
-        require(any(item.fact_key.name == d.fact_key.name and item.key.name == d.key.name for item in rel_lookups))
-        tests = sorted({f'"{item.key.name}" IN (SELECT "{item.fact_key.name}" FROM changed)' for item in rel_lookups})
-        if len(tests) == 1:
-            require(not extra_rows)
-        else:
-            fact_cols = ", ".join(sorted({f'"{item.fact_key.name}"' for item in rel_lookups}))
-            _verify_snapshot_rows(q, d.relation, f'WHERE {" OR ".join(tests)}', [ids], candidates,
-                                  f'WITH changed AS (SELECT {fact_cols} FROM {fact.sql} WHERE "{q.fact_key}" IN (SELECT unnest(?::HUGEINT[])))')
-    elif extra_rows:
-        _verify_snapshot_rows(q, d.relation, f"WHERE {table.identity} IN (SELECT unnest(?::BIGINT[]))", [[b.identity[-1] for b in extra_rows]], extra_rows)
-
-
+        rel = [i for i in lookups if i.relation == d.relation]
+        tests = sorted({f'"{i.key.name}" IN (SELECT "{i.fact_key.name}" FROM changed)' for i in rel})
+        require(any(i.fact_key.name == d.fact_key.name and i.key.name == d.key.name for i in rel) and (len(tests) > 1 or not parts[1]))
+        if len(tests) > 1:
+            _verify_snapshot_rows(q, d.relation, f'WHERE {" OR ".join(tests)}', [ids], candidates, cte.format(", ".join(sorted({f'"{i.fact_key.name}"' for i in rel}))))
+    elif parts[1]:
+        _verify_snapshot_rows(q, d.relation, f"WHERE {table.identity} IN (SELECT unnest(?::BIGINT[]))", [[b.identity[-1] for b in parts[1]]], parts[1])
 def check_c(trace: Trace, changed: frozenset[int], scale: int, lookups: Sequence[Lookup] | None = None,
-            limit: int | None = None, snap: Snapshot | None = None, query: Query | None = None) -> None:
+            limit: int | None = None, snap: Snapshot | None = None, query: Query | QueryBinding | None = None) -> None:
     try:
         _check_c(trace, changed, scale, lookups, limit, snap, query)
     except (duckdb.Error, ArithmeticError) as error:
         raise ReplayError("CHECK_C") from error
-
-
 def _check_c(trace: Trace, changed: frozenset[int], scale: int, lookups: Sequence[Lookup] | None,
-             limit: int | None, snap: Snapshot | None, query: Query | None) -> None:
-    require(type(trace) is Trace and all(type(fid) is int for fid in changed)
-            and (limit is None or (type(limit) is int and limit >= 0 and len(changed) <= limit)))
+             limit: int | None, snap: Snapshot | None, query: Query | QueryBinding | None) -> None:
+    require(type(trace) is Trace and all(type(fid) is int for fid in changed) and (limit is None or (type(limit) is int and limit >= 0 and len(changed) <= limit)))
     q, inputs, stages, terminal = trace
-    require(type(q) is Query and (query is None or q is query) and type(q.snap) is Snapshot and (snap is None or q.snap is snap)
-            and type(inputs) is list and type(stages) is list and type(terminal) is list and all(type(s) is Stage for s in stages)
-            and _same_value(tuple(s.source for s in stages), (*q.joins, *q.filters[""])))
+    actual = bind_query(q)
+    expected = actual if query is None else (query if type(query) is QueryBinding else bind_query(query))
+    q = resolve_query(expected, snap)
+    require(actual.snap is q.snap and _same_value(actual, expected) and type(inputs) is list and type(stages) is list and type(terminal) is list
+            and all(type(s) is Stage for s in stages) and _same_value(tuple(s.source for s in stages), (*q.joins, *q.filters[""])))
     tables, fact = q.snap.tables, q.snap.tables[q.fact]
-    if lookups is not None:
-        require(all(isinstance(i, Lookup) and i.relation in tables
-                    and isinstance(i.key, Column) and re.fullmatch(NAME, i.key.name) is not None and i.key.name in tables[i.relation].columns
-                    and isinstance(i.fact_key, Column) and re.fullmatch(NAME, i.fact_key.name) is not None and i.fact_key.name in fact.columns
-                    for i in lookups))
+    require(lookups is None or all(isinstance(i, Lookup) and i.relation in tables and isinstance(i.key, Column) and re.fullmatch(NAME, i.key.name) is not None and i.key.name in tables[i.relation].columns and isinstance(i.fact_key, Column) and re.fullmatch(NAME, i.fact_key.name) is not None and i.fact_key.name in fact.columns for i in lookups))
     require((scan := next((s for s, pair in q.scans.items() if pair == (q.fact, q.base)), None)) is not None)
     root_bases: list[Base] = []
     for r in inputs:
-        require(type(r) is Row and _same_value(r.stage, scan)
-                and type(r.bindings) is dict and _same_value(tuple(r.bindings), (q.base,)))
-        base = r.bindings[q.base]
-        if type(base) is not Base:
+        require(type(r) is Row and _same_value(r.stage, scan) and type(r.bindings) is dict and _same_value(tuple(r.bindings), (q.base,)))
+        if type(base := r.bindings[q.base]) is not Base:
             raise ReplayError("CHECK_C")
-        require(valid_identity(base.identity, q.fact, fact) and type(base.values) is dict and type(base.business) is dict
-                and type(base.filters) is dict and not base.filters and type(base.ranks) is dict and not base.ranks
-                and type(r.fact) is int and type(base.values.get(q.fact_key)) is int and base.values[q.fact_key] == r.fact and r.parent is None)
+        require(valid_identity(base.identity, q.fact, fact) and type(base.values) is dict and type(base.business) is dict and type(base.filters) is dict and not base.filters and type(base.ranks) is dict and not base.ranks and type(r.fact) is int and type(base.values.get(q.fact_key)) is int and base.values[q.fact_key] == r.fact and r.parent is None)
         root_bases.append(base)
     require(len({r.id[2] for r in inputs}) == len(inputs) == len(changed) and {r.fact for r in inputs} == changed)
-    ids = [str(i) for i in sorted(changed)]
-    seen_rows: dict[str, int] = {q.fact: len(changed)}
+    ids, seen_rows = [str(i) for i in sorted(changed)], {q.fact: len(changed)}
     if ids:
         root_bases.sort(key=lambda b: b.identity[-1])
         _verify_snapshot_rows(q, q.fact, f'WHERE "{q.fact_key}" IN (SELECT unnest(?::HUGEINT[]))', [ids], root_bases)
-    else:
-        q.snap.db.execute("SELECT 1").fetchall()
     for stage in stages:
         if isinstance(op := stage.operation, Dimension):
             d = op.lookup
-            require(type(d) is Lookup and _same_value(d.join, stage.source)
-                    and _same_value((d.kind, d.fact_key, d.key), q.joins.get(d.join)))
+            require(type(d) is Lookup and _same_value(d.join, stage.source) and _same_value((d.kind, d.fact_key, d.key), q.joins.get(d.join)))
             name = q.names[d.key.alias]
             relation, _ = q.inputs.get(name, (name, []))
-            require(_same_value(d.qualify, q.qualifies.get(name)) and _same_value(d.relation, relation))
-            table = tables[relation]
-            require(type(op) is Dimension and type(op.candidates) is list)
+            require(_same_value(d.qualify, q.qualifies.get(name)) and _same_value(d.relation, relation) and type(op) is Dimension and type(op.candidates) is list)
             seen_rows[relation] = max(seen_rows.get(relation, 0), len(op.candidates))
             require(limit is None or sum(seen_rows.values()) <= limit)
             _verify_candidates(q, d, trace.roots, op.candidates, ids, lookups)
-            require(type(op.winners) is dict and all(type(w) is tuple and all(valid_identity(x, relation, table) for x in w) for w in op.winners.values()))
             rebuilt = dimension(q, d, trace.roots, op.candidates, None)
-            # Reconciliation reads filter and rank evidence from the partition entries.
-            require(type(op.tests) is dict and _same_value(tuple(op.tests.items()), tuple(rebuilt.tests.items()))
-                    and op.winners == rebuilt.winners and type(op.partitions) is dict
-                    and {(type(k), k) for k in op.partitions} == {(type(k), k) for k in rebuilt.partitions}
-                    and {(type(k), k) for k in op.winners} == {(type(k), k) for k in rebuilt.winners}
-                    and all(type(rec := op.partitions[k]) is list and len(rec) == len(rows) and all(a is b for a, b in zip(rec, rows, strict=True))
-                            for k, rows in rebuilt.partitions.items()))
+            require(type(op.tests) is dict and _same_value(tuple(op.tests.items()), tuple(rebuilt.tests.items())) and _same_value(op.winners, rebuilt.winners)
+                    and type(op.partitions) is dict and {(type(k), k) for k in op.partitions} == {(type(k), k) for k in rebuilt.partitions}
+                    and all(type(rec := op.partitions[k]) is list and len(rec) == len(rows) and all(a is b for a, b in zip(rec, rows, strict=True)) for k, rows in rebuilt.partitions.items()))
         else:
             require(stage.source in q.filters[""] and _same_value(op, predicate(q, q.filters[""][stage.source])))
         # Inspect the recorded keys before lookups or equality can equate False or 0.0 with 0.
@@ -524,16 +507,14 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int, lookups: Sequenc
             for i in range(count):
                 bindings = (row.bindings | {d.key.alias: partition[i] if partition else d.join}
                             if isinstance(op, Dimension) else row.bindings)
-                child, expected = next(children, None), Row(row.fact, stage.source, bindings, parent)
-                require(child is not None and _same_row(child, expected)
-                        and valid_row_id(child.parent, tables) and valid_row_id(child.id, tables))
+                child, expected_row = next(children, None), Row(row.fact, stage.source, bindings, parent)
+                require(child is not None and _same_row(child, expected_row) and valid_row_id(child.parent, tables) and valid_row_id(child.id, tables))
         require(next(children, None) is None and stage.deaths == dead)
         require(len({r.id for r in stage.rows}) == len(stage.rows))
         inputs = stage.rows
-    require(len(terminal) == len(inputs))
-    require(all(type(t) is Terminal and _same_row(t.row, r)
-                and valid_row_id(t.row.id, tables) and (t.row.parent is None or valid_row_id(t.row.parent, tables))
-                and _same_value(t[1:], project(q, r, scale)[1:]) for r, t in zip(inputs, terminal)))
+    require(len(terminal) == len(inputs) and all(type(t) is Terminal and _same_row(t.row, r)
+            and valid_row_id(t.row.id, tables) and (t.row.parent is None or valid_row_id(t.row.parent, tables))
+            and _same_value(t[1:], project(q, r, scale)[1:]) for r, t in zip(inputs, terminal)))
 
 
 class Evidence(NamedTuple):
@@ -545,15 +526,16 @@ class Evidence(NamedTuple):
 
 def run_phase2(old: Query, left: list[Lookup], new: Query, right: list[Lookup],
                summary: Phase1Summary, limit: int = 5_000_000) -> Evidence:
-    require(type(old) is Query and type(new) is Query and type(old.snap) is Snapshot and old.snap is new.snap and old.side == "old" and new.side == "new" and (old.fact, old.fact_key) == (new.fact, new.fact_key))
-    budget, changed, lookups, trusted = Budget(limit), summary.changed_facts, left + right, query_lookups(old) + query_lookups(new)
+    old_b, new_b = bind_query(old), bind_query(new)
+    require(old_b.snap is new_b.snap and old_b.meta[1:4] == ("old", new_b.meta[2], new_b.meta[3]) and new_b.meta[1] == "new")
+    budget, changed, lookups, trusted = Budget(limit), summary.changed_facts, left + right, query_lookups(resolve_query(old_b)) + query_lookups(resolve_query(new_b))
     try:
         bases = retrieve(old, lookups, changed, budget)
         traces = []
-        for q, dims, states in ((old, left, summary.old_contributions), (new, right, summary.new_contributions)):
+        for q, b, dims, states in ((old, old_b, left, summary.old_contributions), (new, new_b, right, summary.new_contributions)):
             trace = replay(q, dims, bases, summary.scale, budget)
             check_b(trace, states, changed)
-            check_c(trace, changed, summary.scale, lookups=trusted, limit=limit, snap=old.snap, query=q)
+            check_c(trace, changed, summary.scale, lookups=trusted, limit=limit, snap=old_b.snap, query=b)
             traces.append(trace)
         return Evidence(bases, traces[0], traces[1], budget.retained)
     except (duckdb.Error, ArithmeticError) as error:
