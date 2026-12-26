@@ -16,7 +16,7 @@ import duckdb
 from .frontend import Query, Source, source_location
 from .phase1 import ABSENT, Phase1Summary, State, format_amount, to_units
 from .preflight import Identity, Tie
-from .replay import Base, Dimension, Evidence, Test, Trace, check_c
+from .replay import Base, Dimension, Evidence, Test, Trace, check_c, query_lookups
 from .replay import ReplayError as ReconcileError
 from .snapshot import NAME, VERSIONS, connect, local
 
@@ -258,10 +258,11 @@ def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], p
         raise ReconcileError("INCOMPLETE_EVIDENCE") from error
 def check_coverage(summary: Phase1Summary, facts: dict[int, FactEvidence], partitions: tuple[Events, ...], queries: tuple[Query, Query] | None = None) -> None:
     require(facts == checked_facts(summary, {f: e.payload for f, e in facts.items()}, partitions, queries))
-def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "") -> Reconciliation:
+def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "", limit: int | None = None) -> Reconciliation:
     partitions: list[Events] = []
+    lookups = query_lookups(evidence.old.query) + query_lookups(evidence.new.query)
     for trace in (evidence.old, evidence.new):
-        check_c(trace, summary.changed_facts, summary.scale)
+        check_c(trace, summary.changed_facts, summary.scale, lookups=lookups, limit=limit)
     left, right = observe(evidence.old, partitions), observe(evidence.new, partitions)
     facts = checked_facts(summary, {f: {"old": left[f], "new": right[f]} for f in left}, tuple(partitions), (evidence.old.query, evidence.new.query))
     return group_facts(summary, facts, unit, tuple(partitions))

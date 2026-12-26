@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from conftest import SIMPLE
-from test_replay import reconstruct
+from test_replay import reconstructed
 
 from tieout import cli
 from tieout.core import reconcile as core
@@ -82,11 +82,11 @@ def test_v17_thousand_facts_single_cohort(case):
     assert all(token not in sig for token in ("1000", "2049", "1.25", "East", "West", "2025-01-01")) and "WITNESS_DIFF" in sig and "ORIGIN_CHANGE" not in sig
     case.out.unlink()
     case.execute("update orders set customer=1; create or replace table addresses as select 1 customer, i aid, if(i<128,'E','W') as label, i<128 as created_at, i>=128 as updated_at from range(256) t(i)")
-    s17, e17 = reconstruct(case, tpl.format("created_at"), tpl.format("updated_at"))
-    r17, parts = core.reconcile(s17, e17), MagicMock()
-    parts.__getitem__.side_effect = r17.partitions.__getitem__
-    core.check_coverage(s17, r17.facts, parts, (e17.old.query, e17.new.query))
-    assert parts.__getitem__.call_count == len(r17.partitions) == 2
+    with reconstructed(case, tpl.format("created_at"), tpl.format("updated_at")) as (s17, e17):
+        r17, parts = core.reconcile(s17, e17), MagicMock()
+        parts.__getitem__.side_effect = r17.partitions.__getitem__
+        core.check_coverage(s17, r17.facts, parts, (e17.old.query, e17.new.query))
+        assert parts.__getitem__.call_count == len(r17.partitions) == 2
     assert "facts=1050" in changed(case, case.out)
     tables = dump_artifact(case.out)
     assert len(tables["partitions"]) == 2 and len(tables["evidence"]) == 1050 and all(e.count('"Competitor"') == 255 and e.count('"Filtered"') == 1 for _, e in tables["partitions"])
@@ -130,17 +130,17 @@ def test_uncovered_zero_gross_and_invariants():
 @pytest.mark.parametrize("old", [SIMPLE, "with a as (select * from addresses where priority=1) select o.region, sum(o.quantity*a.price) as revenue from orders o join a on o.customer=a.customer group by o.region", "select a.label as region, sum(o.amount) as revenue from orders o join addresses a on o.customer=a.customer group by a.label"])
 def test_incomplete_zero_disappearance(case, old):
     case.execute("delete from orders where id=10; update orders set amount=0, quantity=0, customer=1")
-    summary, ev = reconstruct(case, old, SIMPLE.replace("group by", "where id=10 group by"))
-    rec = core.reconcile(summary, ev)
-    assert summary.fact_gross == {20: 0}
-    ev.old.terminal.pop()
-    with pytest.raises(core.ReconcileError) as err:
-        core.reconcile(summary, ev)
-    assert err.value.exit_code == 4
-    fact, events = rec.facts[20], rec.facts[20].payload["old"]
-    incomplete = [events[:3], *(events[:i] + events[i+1:] for i, e in enumerate(events) if e[0].startswith("Origin"))]
-    for bad in (fact._replace(group_deltas={}), *(fact._replace(payload=dict(fact.payload, old=e)) for e in incomplete)):
-        reject_publish(case, ev, summary, rec._replace(facts={20: bad}))
+    with reconstructed(case, old, SIMPLE.replace("group by", "where id=10 group by")) as (summary, ev):
+        rec = core.reconcile(summary, ev)
+        assert summary.fact_gross == {20: 0}
+        ev.old.terminal.pop()
+        with pytest.raises(core.ReconcileError) as err:
+            core.reconcile(summary, ev)
+        assert err.value.exit_code == 4
+        fact, events = rec.facts[20], rec.facts[20].payload["old"]
+        incomplete = [events[:3], *(events[:i] + events[i+1:] for i, e in enumerate(events) if e[0].startswith("Origin"))]
+        for bad in (fact._replace(group_deltas={}), *(fact._replace(payload=dict(fact.payload, old=e)) for e in incomplete)):
+            reject_publish(case, ev, summary, rec._replace(facts={20: bad}))
 
 def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     case.execute("""create or replace table orders(id hugeint, customer int, region varchar, amount decimal(12,2), status varchar); insert into orders values (10482, 1, 'East', 612.00, 'ok'), (20, 2, 'North', 50.00, NULL), (40, 4, 'West', 612.00, 'ok'), (50, 5, 'North', 50.00, 'ok'), ('170141183460469231731687303715884105727', 3, 'South', 10.00, 'ok');
@@ -151,7 +151,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
         create table copies as select * from (values (5), (5)) t(customer)""")
     old = "with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by created desc)=1) select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer group by a.label"
     new = old.replace("created", "updated").replace("active=true", "active=true and eligible=true").replace("group by", "left join copies c on o.customer=c.customer where o.status = 'ok' group by")
-    summ, ev = reconstruct(case, old, new)
+    case.queries(old, new)
     status, report, err, tables = compare_threads(case, "--unit", "$")
     assert status == 1 and not err and len(tables["cohort"]) == report.count(b"\nCohort ") == 4 and json.loads(dict(tables["meta"])["offsets"]) == [[1, 2], [3, 4]] and report.count(b"Offset:") == 2
     before, s1 = case.out.read_bytes(), case.show(10482)
@@ -187,17 +187,18 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     show = case.show(10482)
     assert show.returncode == 0 and show.stdout == s1.stdout and not show.stderr and case.out.read_bytes() == sentinel
     assert (dup := case.cli(out="review.duckdb")).returncode == 2 and not dup.stdout and dup.stderr == "OUTPUT_EXISTS\n" and case.out.read_bytes() == sentinel
-    rec, missing = core.reconcile(summ, ev), case.root / "missing.duckdb"
-    for bad in (rec._replace(partitions=tuple(map(lose_opposing_winner, rec.partitions))), rec._replace(partitions=()), rec._replace(partitions=rec.partitions[:1]), rec._replace(partitions=tuple(p[:1] for p in rec.partitions)), rec._replace(partitions=tuple(reversed(rec.partitions)))):
-        reject_publish(case, ev, summ, bad, missing)
-    for result, error in ((rec, "OUTPUT_EXISTS"), (rec._replace(facts={}), "UNRECONCILED"), (rec._replace(cohorts=()), "UNRECONCILED")):
-        with pytest.raises(ValueError, match=error):
-            core.write_artifact(case.out, ev.old.query, ev.new.query, summ, result, [], {}, case.args())
-    assert case.out.read_bytes() == sentinel and not list(case.root.glob(".tieout-*"))
-    ev.old.stages[0].operation.partitions[1].pop()
-    with pytest.raises(core.ReconcileError, match="CHECK_C") as err:
-        core.write_artifact(missing, ev.old.query, ev.new.query, summ, core.reconcile(summ, ev), [], {}, case.args())
-    assert err.value.exit_code == 4 and not missing.exists()
+    with reconstructed(case, old, new) as (summ, ev):
+        rec, missing = core.reconcile(summ, ev), case.root / "missing.duckdb"
+        for bad in (rec._replace(partitions=tuple(map(lose_opposing_winner, rec.partitions))), rec._replace(partitions=()), rec._replace(partitions=rec.partitions[:1]), rec._replace(partitions=tuple(p[:1] for p in rec.partitions)), rec._replace(partitions=tuple(reversed(rec.partitions)))):
+            reject_publish(case, ev, summ, bad, missing)
+        for result, error in ((rec, "OUTPUT_EXISTS"), (rec._replace(facts={}), "UNRECONCILED"), (rec._replace(cohorts=()), "UNRECONCILED")):
+            with pytest.raises(ValueError, match=error):
+                core.write_artifact(case.out, ev.old.query, ev.new.query, summ, result, [], {}, case.args())
+        assert case.out.read_bytes() == sentinel and not list(case.root.glob(".tieout-*"))
+        ev.old.stages[0].operation.partitions[1].pop()
+        with pytest.raises(core.ReconcileError, match="CHECK_C") as err:
+            core.write_artifact(missing, ev.old.query, ev.new.query, summ, core.reconcile(summ, ev), [], {}, case.args())
+        assert err.value.exit_code == 4 and not missing.exists()
 
 def test_parquet_fact_artifact_roundtrip(case):
     path = case.root / "orders.parquet"
@@ -305,8 +306,9 @@ def test_corrupted_joins_units_and_side_sources(case):
     # Missing Join and partial-pruning Casualty must fail both publication and show.
     case.execute("delete from orders where id=20; create table aux as select * from (values (1,'ok'), (1,'drop')) t(customer,flag)")
     old = "select o.region, sum(o.amount) as revenue from orders o join aux a on o.customer=a.customer group by o.region"
-    s, ev = reconstruct(case, old, old.replace("group by", "where a.flag='ok' group by"))
-    rec, _ = core.reconcile(s, ev), changed(case, case.out)
+    with reconstructed(case, old, old.replace("group by", "where a.flag='ok' group by")) as (s, ev):
+        rec = core.reconcile(s, ev)
+    changed(case, case.out)
     raw, evs = case.out.read_bytes(), rec.facts[10].payload["new"]
     assert any(e[0] == "Join" for e in evs) and any(e[0] == "Casualty" and e[2]["fatal"] == "copy_pruned_filter" for e in evs)
     for drop in ("Join", "Casualty"):
@@ -314,8 +316,9 @@ def test_corrupted_joins_units_and_side_sources(case):
     # Altered SUM units, NULL units, and opposite-side / wrong-span source refs.
     case.out.unlink()
     case.execute("create or replace table orders(id int, region varchar, amount decimal(12,2), alt decimal(12,2), status varchar); insert into orders values (10,'East',10.00,15.00,'ok'), (20,'West',NULL,5.00,NULL)")
-    s, ev = reconstruct(case, "select o.region, sum(o.amount) as revenue from orders o group by o.region", "select o.region, sum(o.alt) as revenue from orders o group by o.region")
-    rec, _ = core.reconcile(s, ev), changed(case, case.out)
+    with reconstructed(case, "select o.region, sum(o.amount) as revenue from orders o group by o.region", "select o.region, sum(o.alt) as revenue from orders o group by o.region") as (s, ev):
+        rec = core.reconcile(s, ev)
+    changed(case, case.out)
     raw, old_e, new_e, old20 = case.out.read_bytes(), rec.facts[10].payload["old"], rec.facts[10].payload["new"], rec.facts[20].payload["old"]
     for u in (9001, None):
         check_bad(s, ev, rec, raw, 10, "new", [(k, r, dict(f, units=u) if k == "Terminal" else f) for k, r, f in new_e])
@@ -326,8 +329,9 @@ def test_corrupted_joins_units_and_side_sources(case):
     check_bad(s, ev, rec, raw, 10, "new", [(k, wrong_col if r == new_e[0][1] else r, f) for k, r, f in new_e], (ev.old.query, ev.new.query))
     case.out.unlink()
     case.execute("create or replace table orders(id int, customer int, region varchar, amount decimal(12,2), status varchar); insert into orders values (1,1,'East',10.00,'ok'), (20,2,'East',10.00,NULL); create or replace table dim as select * from (values (1,'East'), (2,'East')) t(customer,label)")
-    s, ev = reconstruct(case, q_join := "select d.label as region, sum(o.amount) as revenue from orders o join dim d on o.customer=d.customer group by d.label", q_join.replace("group by", "where o.id<0 group by"))
-    rec, _ = core.reconcile(s, ev), changed(case, case.out)
+    with reconstructed(case, q_join := "select d.label as region, sum(o.amount) as revenue from orders o join dim d on o.customer=d.customer group by d.label", q_join.replace("group by", "where o.id<0 group by")) as (s, ev):
+        rec = core.reconcile(s, ev)
+    changed(case, case.out)
     assert (s1 := case.show(1)).returncode == 0 and not s1.stderr and "fact_id=1 " in s1.stdout and "('dim', 0)" in s1.stdout
     raw, swapped = case.out.read_bytes(), rec.facts | {1: rec.facts[20], 20: rec.facts[1]}
     with pytest.raises(core.ReconcileError):
@@ -341,8 +345,9 @@ def test_corrupted_joins_units_and_side_sources(case):
     invalid(case, 20, """UPDATE cohort SET signature='["loss",[["CASUALTY"]]]'""")
     # COUNT(*) membership/units and COUNT(col) NULL units without replaying stored SQL.
     case.out.unlink()
-    s, ev = reconstruct(case, "select o.region, count(*) as revenue from orders o group by o.region", "select o.region, count(o.status) as revenue from orders o group by o.region")
-    rec, _ = core.reconcile(s, ev), changed(case, case.out)
+    with reconstructed(case, "select o.region, count(*) as revenue from orders o group by o.region", "select o.region, count(o.status) as revenue from orders o group by o.region") as (s, ev):
+        rec = core.reconcile(s, ev)
+    changed(case, case.out)
     raw, old_c, new_c = case.out.read_bytes(), rec.facts[20].payload["old"], rec.facts[20].payload["new"]
     check_bad(s, ev, rec, raw, 20, "old", [(k, r, dict(f, units=0) if k == "Terminal" else f) for k, r, f in old_c])
     check_bad(s, ev, rec, raw, 20, "old", [(k, r, dict(f, membership={"o": ["orders", 99]}) if k == "Terminal" else f) for k, r, f in old_c])
