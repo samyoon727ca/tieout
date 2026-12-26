@@ -13,12 +13,13 @@ from typing import Any, NamedTuple
 
 import duckdb
 
+from . import replay
 from .frontend import Query, Source, source_location
 from .phase1 import ABSENT, Phase1Summary, State, format_amount, to_units
 from .preflight import Identity, Tie
 from .replay import Base, Dimension, Evidence, Test, Trace, check_c
 from .replay import ReplayError as ReconcileError
-from .snapshot import NAME, VERSIONS, connect, local
+from .snapshot import NAME, VERSIONS, Snapshot, connect, local
 
 Category = tuple[str, ...]
 Events = list[tuple[str, str, dict[str, Any]]]
@@ -246,6 +247,7 @@ def explain(fact_id: int, payload: dict[str, Any], scale: int, fetch: Callable[[
 def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], partitions: tuple[Events, ...], queries: tuple[Query, Query] | None) -> dict[int, FactEvidence]:
     cache: dict[tuple[str, int], Partition] = {}
     bindings: dict[str, tuple[list[str], list[str], Query | None]] = {s: ([], [], None) for s in ("old", "new")}
+    require(queries is None or (type(queries) is tuple and len(queries) == 2 and all(type(q) is Query for q in queries) and replay.bind_query(queries[0]).snap is replay.bind_query(queries[1]).snap and (queries[0].side, queries[1].side) == ("old", "new") and (queries[0].fact, queries[0].fact_key) == (queries[1].fact, queries[1].fact_key)), "CHECK_C")
     bindings.update({q.side: (list(map(span_ref, q.sources)), [span_ref(q.group_span), span_ref(q.measure_span)], q) for q in queries or ()})
     try:
         require(len({tuple(p["old"][2][2]["physical_identity"]) for p in payloads.values()}) == len(payloads))
@@ -258,12 +260,16 @@ def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], p
         raise ReconcileError("INCOMPLETE_EVIDENCE") from error
 def check_coverage(summary: Phase1Summary, facts: dict[int, FactEvidence], partitions: tuple[Events, ...], queries: tuple[Query, Query] | None = None) -> None:
     require(facts == checked_facts(summary, {f: e.payload for f, e in facts.items()}, partitions, queries))
-def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "") -> Reconciliation:
+def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "", *, queries: tuple[replay.QueryBinding, replay.QueryBinding], limit: int | None = None, snap: Snapshot | None = None) -> Reconciliation:
     partitions: list[Events] = []
-    for trace in (evidence.old, evidence.new):
-        check_c(trace, summary.changed_facts, summary.scale)
+    require(type(evidence) is Evidence and type(evidence.old) is Trace and type(evidence.new) is Trace and type(queries) is tuple and len(queries) == 2 and all(type(q) is replay.QueryBinding for q in queries), "CHECK_C")
+    old_q, new_q = (replay.resolve_query(q, snap) for q in queries)
+    require(old_q.snap is new_q.snap and (old_q.side, new_q.side) == ("old", "new") and (old_q.fact, old_q.fact_key, old_q.by, old_q.measure_name) == (new_q.fact, new_q.fact_key, new_q.by, new_q.measure_name), "CHECK_C")
+    lookups = replay.query_lookups(old_q) + replay.query_lookups(new_q)
+    for trace, expected in ((evidence.old, queries[0]), (evidence.new, queries[1])):
+        check_c(trace, summary.changed_facts, summary.scale, lookups=lookups, limit=limit, snap=old_q.snap, query=expected)
     left, right = observe(evidence.old, partitions), observe(evidence.new, partitions)
-    facts = checked_facts(summary, {f: {"old": left[f], "new": right[f]} for f in left}, tuple(partitions), (evidence.old.query, evidence.new.query))
+    facts = checked_facts(summary, {f: {"old": left[f], "new": right[f]} for f in left}, tuple(partitions), (old_q, new_q))
     return group_facts(summary, facts, unit, tuple(partitions))
 def reconcile_evidence(summary: Phase1Summary, facts: dict[int, FactEvidence], unit: str = "", partitions: tuple[Events, ...] = (), queries: tuple[Query, Query] | None = None) -> Reconciliation:
     check_coverage(summary, {f: e for f, e in facts.items() if e.payload and any(c and c[0] in PRIMARY for c in e.categories)}, partitions, queries)
