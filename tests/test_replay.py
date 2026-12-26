@@ -236,7 +236,10 @@ def test_high_fanout_budget(case):
     assert all(cli(case, s, budget, True) == checked for budget in (0, 1, 100, 2000))
 
 
-@pytest.mark.parametrize("corruption", ["terminal", "parent", "matches", "deaths", "reorder", "wrong_key"])
+@pytest.mark.parametrize("corruption", [
+    "terminal", "count_star", "parent", "matches", "deaths", "filter_condition", "reorder", "wrong_key",
+    "root_source", "filter_source", "lookup_column",
+])
 def test_check_b_and_c_reject_independent_corruption(case, corruption):
     clause = "" if corruption in ("reorder", "wrong_key") else "where a.priority is not null"
     with reconstructed(case, SIMPLE, JOIN.format(clause)) as (s, e):
@@ -249,7 +252,23 @@ def test_check_b_and_c_reject_independent_corruption(case, corruption):
             with pytest.raises(ReplayError, match="^CHECK_C$"):
                 check_c(e.new, s.changed_facts, s.scale)
             return
-        if corruption == "parent":
+        if corruption == "count_star":
+            terminal = e.new.terminal[0]
+            assert terminal.count_star is False
+            e.new.terminal[0] = terminal._replace(count_star=0)
+        elif corruption == "filter_condition":
+            stage = e.new.stages[1]
+            stage.operation = stage.operation._replace(condition=tuple(stage.operation.condition))
+        elif corruption == "root_source":
+            root = e.new.roots[0]
+            e.new.roots[0] = root._replace(stage=tuple(root.stage))
+        elif corruption == "filter_source":
+            stage = e.new.stages[1]
+            stage.source = tuple(stage.source)
+        elif corruption == "lookup_column":
+            lookup = join.operation.lookup
+            join.operation.lookup = lookup._replace(key=tuple(lookup.key))
+        elif corruption == "parent":
             rows = e.new.stages[1].rows
             rows[1] = rows[1]._replace(parent=rows[0].parent)
         elif corruption == "matches":
@@ -380,7 +399,10 @@ def test_check_c_rejects_omitted_dimension_candidate(case, kind, omission, monke
 
 
 @pytest.mark.parametrize("kind", ["duckdb", "parquet"])
-@pytest.mark.parametrize("tamper", ["reordered_forged", "reordered_only", "forged_later_filter", "dict_subclass"])
+@pytest.mark.parametrize("tamper", [
+    "reordered_forged", "reordered_only", "forged_later_filter", "dict_subclass",
+    "tuple_condition", "tuple_column", "filtered_rank",
+])
 def test_check_c_rejects_reordered_or_forged_cte_filter_tests(case, kind, tamper, monkeypatch, capsys):
     relation, flags = "addresses", []
     if kind == "parquet":
@@ -388,7 +410,9 @@ def test_check_c_rejects_reordered_or_forged_cte_filter_tests(case, kind, tamper
         with connect(str(case.db), read_only=True) as db:
             db.sql("SELECT * FROM addresses ORDER BY priority").write_parquet(str(path))
         relation, flags = "parquet_addresses", ["--parquet", f"parquet_addresses={path}"]
-    new = (f"with d as (select * from {relation} where priority > 1 and label = 'E') "
+    qualify = (" qualify row_number() over (partition by customer order by priority asc) = 1"
+               if tamper == "filtered_rank" else "")
+    new = (f"with d as (select * from {relation} where priority > 1 and label = 'E'{qualify}) "
            "select a.label as region, sum(o.amount) as revenue from orders o "
            "left join d a on o.customer=a.customer group by a.label")
     case.queries(SIMPLE, new)
@@ -406,8 +430,20 @@ def test_check_c_rejects_reordered_or_forged_cte_filter_tests(case, kind, tamper
             dim.tests = {second: dim.tests[second], first: dim.tests[first]}
         elif tamper == "forged_later_filter":
             row.filters[second] = False
-        else:
+        elif tamper == "filtered_rank":
+            assert dim.lookup.qualify is not None and not row.ranks
+            row.ranks[dim.lookup.qualify] = 1
+        elif tamper == "dict_subclass":
             dim.tests = OrderedDict(dim.tests)
+        else:
+            test = dim.tests[first]
+            condition = test.condition
+            if tamper == "tuple_condition":
+                condition = tuple(condition)
+            else:
+                condition = condition._replace(column=tuple(condition.column))
+            dim.tests[first] = test._replace(condition=condition)
+            assert dim.tests[first] == test
         assert_only_c_fails(evidence.new, summary.new_contributions, summary)
         assert_only_c_fails(evidence.new, summary.new_contributions, summary, left + right, limit)
         return evidence

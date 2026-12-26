@@ -468,7 +468,7 @@ def check_c(trace: Trace, changed: frozenset[int], scale: int,
 def _check_c(trace: Trace, changed: frozenset[int], scale: int,
              lookups: Sequence[Lookup] | None, limit: int | None) -> None:
     q, inputs, stages, terminal = trace
-    require([s.source for s in stages] == [*q.joins, *q.filters[""]])
+    require(_same_value(tuple(s.source for s in stages), (*q.joins, *q.filters[""])))
     require(all(type(fid) is int for fid in changed))
     require(limit is None or (type(limit) is int and limit >= 0 and len(changed) <= limit))
     tables, fact = q.snap.tables, q.snap.tables[q.fact]
@@ -481,7 +481,7 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int,
                     and item.fact_key.name in fact.columns)
     root_bases: list[Base] = []
     for r in inputs:
-        require(q.scans.get(r.stage) == (q.fact, q.base) and r.bindings.keys() == {q.base})
+        require(type(r.stage) is Source and q.scans.get(r.stage) == (q.fact, q.base) and r.bindings.keys() == {q.base})
         base = r.bindings[q.base]
         if not isinstance(base, Base):
             raise ReplayError("CHECK_C")
@@ -500,10 +500,11 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int,
     for stage in stages:
         if isinstance(op := stage.operation, Dimension):
             d = op.lookup
-            require(d.join == stage.source and q.joins.get(d.join) == (d.kind, d.fact_key, d.key))
+            require(type(d) is Lookup and _same_value(d.join, stage.source)
+                    and _same_value((d.kind, d.fact_key, d.key), q.joins.get(d.join)))
             name = q.names[d.key.alias]
             relation, _ = q.inputs.get(name, (name, []))
-            require(d.qualify == q.qualifies.get(name) and d.relation == relation)
+            require(_same_value(d.qualify, q.qualifies.get(name)) and d.relation == relation)
             table = tables[relation]
             require(type(op.candidates) is list)
             seen_rows[relation] = max(seen_rows.get(relation, 0), len(op.candidates))
@@ -514,17 +515,15 @@ def _check_c(trace: Trace, changed: frozenset[int], scale: int,
                 for winners in op.winners.values()))
             rebuilt = dimension(q, d, trace.roots, op.candidates, None)
             # Reconciliation reads filter and rank evidence from the partition entries.
-            require(type(op.tests) is dict and list(op.tests) == list(rebuilt.tests)
-                    and all(type(k) is Source and type(v) is Test and _same_value(v.literal, rv.literal)
-                            for (k, v), rv in zip(op.tests.items(), rebuilt.tests.values(), strict=True))
-                    and op.tests == rebuilt.tests and op.winners == rebuilt.winners and type(op.partitions) is dict
+            require(type(op.tests) is dict and _same_value(tuple(op.tests.items()), tuple(rebuilt.tests.items()))
+                    and op.winners == rebuilt.winners and type(op.partitions) is dict
                     and {(type(k), k) for k in op.partitions} == {(type(k), k) for k in rebuilt.partitions}
                     and {(type(k), k) for k in op.winners} == {(type(k), k) for k in rebuilt.winners}
                     and all(type(recorded := op.partitions[key]) is list and len(recorded) == len(rows)
                             and all(a is b for a, b in zip(recorded, rows, strict=True))
                             for key, rows in rebuilt.partitions.items()))
         else:
-            require(stage.source in q.filters[""] and op == predicate(q, q.filters[""][stage.source]))
+            require(stage.source in q.filters[""] and _same_value(op, predicate(q, q.filters[""][stage.source])))
         # Inspect the recorded keys before lookups or equality can equate False or 0.0 with 0.
         require(all(valid_row_id(key, tables) for key in stage.outcomes))
         require(all(valid_row_id(key, tables) for key in stage.deaths))
