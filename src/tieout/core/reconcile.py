@@ -18,7 +18,7 @@ from .phase1 import ABSENT, Phase1Summary, State, format_amount, to_units
 from .preflight import Identity, Tie
 from .replay import Base, Dimension, Evidence, Test, Trace, check_c, query_lookups
 from .replay import ReplayError as ReconcileError
-from .snapshot import NAME, VERSIONS, connect, local
+from .snapshot import NAME, VERSIONS, Snapshot, connect, local
 
 Category = tuple[str, ...]
 Events = list[tuple[str, str, dict[str, Any]]]
@@ -246,6 +246,7 @@ def explain(fact_id: int, payload: dict[str, Any], scale: int, fetch: Callable[[
 def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], partitions: tuple[Events, ...], queries: tuple[Query, Query] | None) -> dict[int, FactEvidence]:
     cache: dict[tuple[str, int], Partition] = {}
     bindings: dict[str, tuple[list[str], list[str], Query | None]] = {s: ([], [], None) for s in ("old", "new")}
+    require(queries is None or (len(queries) == 2 and all(type(q) is Query for q in queries) and type(queries[0].snap) is Snapshot and queries[0].snap is queries[1].snap), "CHECK_C")
     bindings.update({q.side: (list(map(span_ref, q.sources)), [span_ref(q.group_span), span_ref(q.measure_span)], q) for q in queries or ()})
     try:
         require(len({tuple(p["old"][2][2]["physical_identity"]) for p in payloads.values()}) == len(payloads))
@@ -258,11 +259,14 @@ def checked_facts(summary: Phase1Summary, payloads: dict[int, dict[str, Any]], p
         raise ReconcileError("INCOMPLETE_EVIDENCE") from error
 def check_coverage(summary: Phase1Summary, facts: dict[int, FactEvidence], partitions: tuple[Events, ...], queries: tuple[Query, Query] | None = None) -> None:
     require(facts == checked_facts(summary, {f: e.payload for f, e in facts.items()}, partitions, queries))
-def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "", limit: int | None = None) -> Reconciliation:
+def reconcile(summary: Phase1Summary, evidence: Evidence, unit: str = "", limit: int | None = None, snap: Snapshot | None = None) -> Reconciliation:
     partitions: list[Events] = []
-    lookups = query_lookups(evidence.old.query) + query_lookups(evidence.new.query)
+    require(type(evidence.old) is Trace and type(evidence.new) is Trace and type(old_q := evidence.old.query) is Query and type(new_q := evidence.new.query) is Query, "CHECK_C")
+    target = old_q.snap if snap is None else snap
+    require(type(target) is Snapshot and old_q.snap is target and new_q.snap is target and old_q.side == "old" and new_q.side == "new" and (old_q.fact, old_q.fact_key) == (new_q.fact, new_q.fact_key), "CHECK_C")
+    lookups = query_lookups(old_q) + query_lookups(new_q)
     for trace in (evidence.old, evidence.new):
-        check_c(trace, summary.changed_facts, summary.scale, lookups=lookups, limit=limit)
+        check_c(trace, summary.changed_facts, summary.scale, lookups=lookups, limit=limit, snap=target)
     left, right = observe(evidence.old, partitions), observe(evidence.new, partitions)
     facts = checked_facts(summary, {f: {"old": left[f], "new": right[f]} for f in left}, tuple(partitions), (evidence.old.query, evidence.new.query))
     return group_facts(summary, facts, unit, tuple(partitions))

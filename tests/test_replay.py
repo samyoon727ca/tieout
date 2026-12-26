@@ -1,5 +1,6 @@
 """Checked Phase 2 using real snapshots and the installed CLI."""
 import sys
+from argparse import Namespace
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import replace
@@ -14,7 +15,7 @@ from tieout.core import reconcile as core
 from tieout.core.frontend import Query
 from tieout.core.phase1 import format_summary, run_phase1
 from tieout.core.preflight import audit, prepare
-from tieout.core.replay import Base, ReplayError, check_b, check_c, run_phase2
+from tieout.core.replay import Base, Evidence, ReplayError, check_b, check_c, run_phase2
 from tieout.core.snapshot import connect, snapshot
 from tieout.example import refactor
 
@@ -354,6 +355,218 @@ def test_check_c_rejects_copied_demo_losing_competitor(tmp_path, monkeypatch, ca
          "--fact", "orders.order_id", "--by", "region", "--measure", "revenue", "--out", str(review)],
         review, corrupt_phase2,
     )
+
+
+@pytest.mark.parametrize("target", [
+    "join_child_both", "join_child_false_filter", "join_child_bad_rank", "filter_child_both",
+    "terminal_false_filter", "terminal_bad_rank", "terminal_both", "terminal_exact_copy",
+    "root_copy_terminal", "root_filters", "root_ranks",
+])
+def test_check_c_rejects_copied_demo_binding_evidence(tmp_path, target, monkeypatch, capsys):
+    demo = tmp_path / "demo"
+    refactor(str(demo))
+    review = demo / "review.duckdb"
+
+    def corrupt_phase2(old, left, new, right, summary, limit):
+        evidence = run_phase2(old, left, new, right, summary, limit)
+        trace = evidence.new
+        join, aux_join, pred = trace.stages
+        dim = join.operation
+        winner = dim.partitions[1][0]
+        span, = dim.tests
+        qualify = dim.lookup.qualify
+        assert winner.business == {"address_id": 91} and winner.filters[span] is True and winner.ranks[qualify] == 1
+        if target in ("root_filters", "root_ranks"):
+            root_base = trace.roots[0].bindings[trace.query.base]
+            if target == "root_filters":
+                root_base.filters[span] = False
+            else:
+                root_base.ranks[qualify] = 999
+        elif target == "root_copy_terminal":
+            t = trace.terminal[0]
+            root_base = t.row.bindings[trace.query.base]
+            forged = replace(root_base, filters={span: False}, ranks={qualify: 999})
+            trace.terminal[0] = t._replace(row=t.row._replace(bindings=t.row.bindings | {trace.query.base: forged}))
+        else:
+            filters = dict(winner.filters)
+            ranks = dict(winner.ranks)
+            if "false_filter" in target or "both" in target:
+                filters[span] = False
+            if "bad_rank" in target or "both" in target:
+                ranks[qualify] = 999
+            forged = replace(winner, filters=filters, ranks=ranks)
+            if target.startswith("join_child"):
+                idx = next(i for i, r in enumerate(join.rows) if r.fact == 10482)
+                assert join.rows[idx].bindings["a"] is winner
+                join.rows[idx] = join.rows[idx]._replace(bindings=join.rows[idx].bindings | {"a": forged})
+                for stage in (aux_join, pred):
+                    for i, r in enumerate(stage.rows):
+                        if r.fact == 10482:
+                            stage.rows[i] = r._replace(bindings=r.bindings | {"a": forged})
+                for i, t in enumerate(trace.terminal):
+                    if t.row.fact == 10482:
+                        trace.terminal[i] = t._replace(row=t.row._replace(bindings=t.row.bindings | {"a": forged}))
+            elif target == "filter_child_both":
+                idx = next(i for i, r in enumerate(pred.rows) if r.fact == 10482)
+                assert pred.rows[idx].bindings["a"] is winner
+                pred.rows[idx] = pred.rows[idx]._replace(bindings=pred.rows[idx].bindings | {"a": forged})
+                for i, t in enumerate(trace.terminal):
+                    if t.row.fact == 10482:
+                        trace.terminal[i] = t._replace(row=t.row._replace(bindings=t.row.bindings | {"a": forged}))
+            else:
+                idx = next(i for i, t in enumerate(trace.terminal) if t.row.fact == 10482)
+                t = trace.terminal[idx]
+                assert t.row.bindings["a"] is winner
+                trace.terminal[idx] = t._replace(row=t.row._replace(bindings=t.row.bindings | {"a": forged}))
+        assert_only_c_fails(trace, summary.new_contributions, summary)
+        assert_only_c_fails(trace, summary.new_contributions, summary, left + right, limit)
+        return evidence
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(demo / "old.sql"), str(demo / "new.sql"), "--db", str(demo / "snap.duckdb"),
+         "--fact", "orders.order_id", "--by", "region", "--measure", "revenue", "--out", str(review)],
+        review, corrupt_phase2,
+    )
+
+
+@pytest.mark.parametrize("target", ["child", "terminal"])
+def test_check_c_rejects_copied_parquet_binding_evidence(case, target, monkeypatch, capsys):
+    path = case.root / "addresses.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        db.sql("SELECT * FROM addresses ORDER BY priority").write_parquet(str(path))
+    new = ("with d as (select * from parquet_addresses where priority >= 1 "
+           "qualify row_number() over (partition by customer order by priority asc) = 1) "
+           "select d.label as region, sum(o.amount) as revenue from orders o "
+           "join d on o.customer = d.customer group by d.label")
+    case.queries(SIMPLE, new)
+
+    def corrupt_phase2(old, left, new, right, summary, limit):
+        evidence = run_phase2(old, left, new, right, summary, limit)
+        trace = evidence.new
+        join, = trace.stages
+        dim = join.operation
+        winner = dim.partitions[1][0]
+        span, = dim.tests
+        forged = replace(winner, filters={span: False}, ranks={dim.lookup.qualify: 999})
+        if target == "child":
+            join.rows[0] = join.rows[0]._replace(bindings=join.rows[0].bindings | {"d": forged})
+        t = trace.terminal[0]
+        trace.terminal[0] = t._replace(row=t.row._replace(bindings=t.row.bindings | {"d": forged}))
+        assert_only_c_fails(trace, summary.new_contributions, summary)
+        assert_only_c_fails(trace, summary.new_contributions, summary, left + right, limit)
+        return evidence
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", "orders.id",
+         "--by", "region", "--measure", "revenue", "--out", str(case.out),
+         "--parquet", f"parquet_addresses={path}"],
+        case.out, corrupt_phase2,
+    )
+
+
+@pytest.mark.parametrize("mode", ["mixed_old", "both_other_snapshot"])
+def test_reconcile_rejects_mixed_live_snapshots_omitting_demo_competitor(tmp_path, mode, monkeypatch, capsys):
+    demo = tmp_path / "demo"
+    refactor(str(demo))
+    fact_only = demo / "fact_only.sql"
+    fact_only.write_text("SELECT status AS region, SUM(amount) AS revenue FROM orders GROUP BY status\n")
+    snap2_path = demo / "snap2.duckdb"
+    snap2_path.write_bytes((demo / "snap.duckdb").read_bytes())
+    with connect(str(snap2_path)) as db:
+        db.execute("DELETE FROM addresses WHERE address_id = 91")
+    review = demo / "review.duckdb"
+
+    def make_args(db_path):
+        return Namespace(
+            sql=[str(demo / "old.sql"), str(fact_only)], db=str(db_path), fact="orders.order_id",
+            by="region", measure="revenue", out=None, unit=None, parquet=[], threads=None,
+            evidence_budget=5_000_000,
+        )
+
+    args1, args2 = make_args(demo / "snap.duckdb"), make_args(snap2_path)
+    old_sql, new_sql = (demo / "old.sql").read_text(), fact_only.read_text()
+
+    with snapshot(args1) as snap1, snapshot(args2) as snap2:
+        old1, new1 = Query(old_sql, "old", snap1, args1), Query(new_sql, "new", snap1, args1)
+        old2, new2 = Query(old_sql, "old", snap2, args2), Query(new_sql, "new", snap2, args2)
+        left1, right1 = prepare(old1), prepare(new1)
+        left2, right2 = prepare(old2), prepare(new2)
+        s1, s2 = run_phase1(old1, left1, new1, right1), run_phase1(old2, left2, new2, right2)
+        assert s1 == s2
+        e1, e2 = run_phase2(old1, left1, new1, right1, s1), run_phase2(old2, left2, new2, right2, s2)
+        assert [b.business["address_id"] for b in e1.old.stages[0].operation.partitions[1]] == [88, 91]
+        assert [b.business["address_id"] for b in e2.old.stages[0].operation.partitions[1]] == [88]
+        # Each trace is individually valid on its own live snapshot, but mixing or rebinding fails.
+        check_c(e2.old, s1.changed_facts, s1.scale)
+        check_c(e1.new, s1.changed_facts, s1.scale)
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            check_c(e2.old, s1.changed_facts, s1.scale, snap=snap1)
+        assert err.value.exit_code == 4
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            run_phase2(old2, left2, new1, right1, s1)
+        assert err.value.exit_code == 4
+        mixed = Evidence(e1.bases, e2.old, e1.new, e1.retained)
+        for ev_arg, bound in ((mixed, None), (mixed, snap1), (e2, snap1)):
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s1, ev_arg, snap=bound)
+            assert err.value.exit_code == 4
+        rec2 = core.reconcile(s2, e2, snap=snap2)
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            core.reconcile_evidence(s1, rec2.facts, "", rec2.partitions, (old2, new1))
+        assert err.value.exit_code == 4
+
+    with snapshot(args2) as live_snap2:
+        old2 = Query(old_sql, "old", live_snap2, args2)
+        new2 = Query(new_sql, "new", live_snap2, args2)
+        left2, right2 = prepare(old2), prepare(new2)
+        s2 = run_phase1(old2, left2, new2, right2)
+        e2 = run_phase2(old2, left2, new2, right2, s2)
+
+        def swap_snapshot(old, left, new, right, summary, limit):
+            e1 = run_phase2(old, left, new, right, summary, limit)
+            assert summary == s2
+            return Evidence(e1.bases, e2.old, e1.new, e1.retained) if mode == "mixed_old" else e2
+
+        assert_cli_check_c_failure(
+            monkeypatch, capsys,
+            ["tieout", str(demo / "old.sql"), str(fact_only), "--db", str(demo / "snap.duckdb"),
+             "--fact", "orders.order_id", "--by", "region", "--measure", "revenue", "--out", str(review)],
+            review, swap_snapshot,
+        )
+
+
+def test_reconcile_rejects_mixed_live_parquet_snapshots(case):
+    p1, p2 = case.root / "addr1.parquet", case.root / "addr2.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        db.sql("SELECT * FROM addresses ORDER BY priority").write_parquet(str(p1))
+        db.sql("SELECT * FROM addresses WHERE priority = 1 ORDER BY priority").write_parquet(str(p2))
+    old = ("with d as (select * from parquet_addresses qualify row_number() over "
+           "(partition by customer order by priority asc) = 1) "
+           "select d.label as region, sum(o.amount) as revenue from orders o "
+           "join d on o.customer = d.customer group by d.label")
+    case.queries(old, SIMPLE)
+    args1, args2 = case.args(f"parquet_addresses={p1}"), case.args(f"parquet_addresses={p2}")
+    args1.out = args2.out = None
+    with snapshot(args1) as snap1, snapshot(args2) as snap2:
+        old1, new1 = Query(old, "old", snap1, args1), Query(SIMPLE, "new", snap1, args1)
+        old2, new2 = Query(old, "old", snap2, args2), Query(SIMPLE, "new", snap2, args2)
+        left1, right1 = prepare(old1), prepare(new1)
+        left2, right2 = prepare(old2), prepare(new2)
+        s1, s2 = run_phase1(old1, left1, new1, right1), run_phase1(old2, left2, new2, right2)
+        assert s1 == s2
+        e1, e2 = run_phase2(old1, left1, new1, right1, s1), run_phase2(old2, left2, new2, right2, s2)
+        assert len(e1.old.stages[0].operation.partitions[1]) == 2
+        assert len(e2.old.stages[0].operation.partitions[1]) == 1
+        mixed = Evidence(e1.bases, e2.old, e1.new, e1.retained)
+        for ev_arg, bound in ((mixed, None), (mixed, snap1), (e2, snap1)):
+            with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+                core.reconcile(s1, ev_arg, snap=bound)
+            assert err.value.exit_code == 4
+        with pytest.raises(ReplayError, match="^CHECK_C$") as err:
+            run_phase2(old2, left2, new1, right1, s1)
+        assert err.value.exit_code == 4
 
 
 @pytest.mark.parametrize("kind", ["duckdb", "parquet"])
