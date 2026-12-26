@@ -842,6 +842,105 @@ def test_check_c_rejects_invalid_recorded_identity(case, kind, target, monkeypat
     assert not case.out.exists()
 
 
+@pytest.mark.parametrize("subst", ["bool", "float"])
+@pytest.mark.parametrize("target", [
+    "root_stage", "stage_source", "child_stage", "child_binding_source",
+    "child_parent_stage", "child_parent_witness", "outcome_stage", "outcome_witness",
+    "death_stage", "death_witness", "terminal_stage", "terminal_parent_stage",
+    "terminal_parent_witness", "terminal_binding_source", "base_filter_key",
+    "base_rank_key", "dim_tests_key", "lookup_qualify",
+])
+def test_check_c_rejects_non_int_source_coordinates(case, subst, target, monkeypatch, capsys):
+    case.execute("insert into orders(id, customer, region, amount, quantity) values (30, 3, 'b', 1.00, 1)")
+    new = ("with d as (select * from addresses where priority >= 1 qualify row_number() over "
+           "(partition by customer order by priority desc) = 1) "
+           "select o.region, sum(o.amount) as revenue from orders o "
+           "left join d a on o.customer = a.customer where o.id <= 20 group by o.region")
+    case.queries(SIMPLE.replace("group by", "where id = 30 group by"), new)
+
+    def bad_source(src):
+        altered = src._replace(line=True) if subst == "bool" else src._replace(start=float(src.start))
+        assert altered == src and hash(altered) == hash(src)
+        return altered
+
+    def bad_key_stage(key):
+        fact, src, witnesses = key
+        return fact, bad_source(src), witnesses
+
+    def bad_key_witness(key):
+        fact, src, (root, witness) = key
+        return fact, src, (root, bad_source(witness))
+
+    def corrupt_phase2(old, left, new, right, summary, limit):
+        evidence = run_phase2(old, left, new, right, summary, limit)
+        trace = evidence.new
+        join, test = trace.stages
+        dim = join.operation
+        if target == "root_stage":
+            trace.roots[0] = trace.roots[0]._replace(stage=bad_source(trace.roots[0].stage))
+        elif target == "stage_source":
+            test.source = bad_source(test.source)
+        elif target == "child_stage":
+            join.rows[0] = join.rows[0]._replace(stage=bad_source(join.rows[0].stage))
+        elif target == "child_binding_source":
+            row = test.rows[1]
+            test.rows[1] = row._replace(bindings=row.bindings | {"a": bad_source(row.bindings["a"])})
+        elif target == "child_parent_stage":
+            test.rows[1] = test.rows[1]._replace(parent=bad_key_stage(test.rows[1].parent))
+        elif target == "child_parent_witness":
+            test.rows[1] = test.rows[1]._replace(parent=bad_key_witness(test.rows[1].parent))
+        elif target == "outcome_stage":
+            key = join.rows[1].id
+            test.outcomes[bad_key_stage(key)] = test.outcomes.pop(key)
+        elif target == "outcome_witness":
+            key = join.rows[1].id
+            test.outcomes[bad_key_witness(key)] = test.outcomes.pop(key)
+        elif target == "death_stage":
+            key = join.rows[2].id
+            test.deaths.remove(key)
+            test.deaths.add(bad_key_stage(key))
+        elif target == "death_witness":
+            key = join.rows[2].id
+            test.deaths.remove(key)
+            test.deaths.add(bad_key_witness(key))
+        elif target == "terminal_stage":
+            t = trace.terminal[1]
+            trace.terminal[1] = t._replace(row=t.row._replace(stage=bad_source(t.row.stage)))
+        elif target == "terminal_parent_stage":
+            t = trace.terminal[1]
+            trace.terminal[1] = t._replace(row=t.row._replace(parent=bad_key_stage(t.row.parent)))
+        elif target == "terminal_parent_witness":
+            t = trace.terminal[1]
+            trace.terminal[1] = t._replace(row=t.row._replace(parent=bad_key_witness(t.row.parent)))
+        elif target == "terminal_binding_source":
+            t = trace.terminal[1]
+            row = t.row
+            trace.terminal[1] = t._replace(row=row._replace(bindings=row.bindings | {"a": bad_source(row.bindings["a"])}))
+        elif target == "base_filter_key":
+            cand = dim.candidates[0]
+            span, = cand.filters
+            cand.filters[bad_source(span)] = cand.filters.pop(span)
+        elif target == "base_rank_key":
+            cand = dim.candidates[0]
+            span, = cand.ranks
+            cand.ranks[bad_source(span)] = cand.ranks.pop(span)
+        elif target == "dim_tests_key":
+            span, = dim.tests
+            dim.tests = {bad_source(span): dim.tests[span]}
+        else:
+            dim.lookup = dim.lookup._replace(qualify=bad_source(dim.lookup.qualify))
+        assert_only_c_fails(trace, summary.new_contributions, summary)
+        assert_only_c_fails(trace, summary.new_contributions, summary, left + right, limit)
+        return evidence
+
+    assert_cli_check_c_failure(
+        monkeypatch, capsys,
+        ["tieout", str(case.old), str(case.new), "--db", str(case.db), "--fact", "orders.id",
+         "--by", "region", "--measure", "revenue", "--out", str(case.out)],
+        case.out, corrupt_phase2,
+    )
+
+
 @pytest.mark.parametrize("same_key", [True, False])
 def test_check_c_rejects_duplicate_physical_witness(case, same_key):
     if not same_key:
