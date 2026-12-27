@@ -1,4 +1,5 @@
 """Checked Phase 2 using real snapshots and the installed CLI."""
+import os
 import sys
 from argparse import Namespace
 from collections import OrderedDict
@@ -309,7 +310,9 @@ def assert_cli_check_c_failure(monkeypatch, capsys, argv, out_path, corrupt_phas
     assert command.main() == 4
     out, err = capsys.readouterr()
     assert not err and out.endswith("CHECK_C\n")
-    assert "Cohort" not in out and "Check C: passed" not in out
+    assert out.startswith("Phase 1 summary: ") and "\nCheck A: passed\n" in out and "\nMetadata " in out
+    assert "Cohort" not in out and "Unexplained" not in out
+    assert "Check B: passed" not in out and "Check C: passed" not in out
     assert not out_path.exists()
 
 
@@ -1752,3 +1755,82 @@ def test_role_specific_keys_and_predicates(case):
     s, e = reconstruct(case, SIMPLE, changed)
     assert e.new.dropped == {20} and e.new.terminal[0].group == "W"
     cli(case, s)
+
+
+@pytest.mark.parametrize("layout", ["duckdb", "parquet_dim", "parquet_both"])
+@pytest.mark.parametrize("corruption", ["omit_losing_competitor", "omit_filtered_candidate", "forged_identity"])
+def test_installed_cli_parquet_and_duckdb_check_c_exit_4(case, layout, corruption, monkeypatch):
+    case.execute("""
+        create or replace table orders(id int, customer int, region varchar, amount decimal(12,2));
+        insert into orders values (10, 1, 'East', 40.00), (20, 2, 'South', 15.00);
+        create or replace table addresses(aid int, customer int, label varchar, priority int);
+        insert into addresses values (1, 1, 'East', 1), (2, 1, 'West', 2), (3, 1, 'FilteredOut', 0), (4, 2, 'South', 1);
+    """)
+    fact_rel, dim_rel, flags = "orders", "addresses", []
+    ord_path, addr_path = case.root / "orders.parquet", case.root / "addresses.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        if layout in ("parquet_dim", "parquet_both"):
+            db.sql("SELECT * FROM addresses ORDER BY rowid").write_parquet(str(addr_path))
+            dim_rel = "pq_addresses"
+            flags.extend(["--parquet", f"{dim_rel}={addr_path}"])
+        if layout == "parquet_both":
+            db.sql("SELECT * FROM orders ORDER BY rowid").write_parquet(str(ord_path))
+            fact_rel = "pq_orders"
+            flags.extend(["--parquet", f"{fact_rel}={ord_path}"])
+
+    tpl = (
+        f"with picked as (select customer, label from {dim_rel} where priority >= 1 "
+        "qualify row_number() over (partition by customer order by priority {order}) = 1) "
+        f"select a.label as region, sum(o.amount) as revenue from {fact_rel} o "
+        "join picked a on o.customer = a.customer group by a.label"
+    )
+    case.queries(tpl.format(order="asc"), tpl.format(order="desc"))
+    fact_arg = f"{fact_rel}.id"
+
+    valid = case.cli(*flags, fact=fact_arg, out="review.duckdb")
+    assert valid.returncode == 1 and not valid.stderr, (valid.stdout, valid.stderr)
+    assert valid.stdout.startswith("Phase 1 summary: changes detected\nCheck A: passed\n")
+    assert "Check B: passed\nCheck C: passed\n" in valid.stdout and case.out.exists()
+    shown = case.show(10)
+    assert shown.returncode == 0 and not shown.stderr
+    expected_fact = (fact_rel, ord_path.name, 0) if layout == "parquet_both" else ("orders", 0)
+    expected_dim0 = (dim_rel, addr_path.name, 0) if layout != "duckdb" else ("addresses", 0)
+    assert f"physical_identity={expected_fact!r}" in shown.stdout
+    assert f"physical_identity={expected_dim0!r}" in shown.stdout
+    expected_phase1 = valid.stdout.split("Unexplained ")[0]
+    case.out.unlink()
+
+    hook = f"""
+import tieout.cli as _cli
+
+_real_run_phase2 = _cli.run_phase2
+
+def _tampered_run_phase2(old, left, new, right, summary, limit=5_000_000):
+    ev = _real_run_phase2(old, left, new, right, summary, limit)
+    dim = ev.old.stages[0].operation
+    mode = {corruption!r}
+    if mode == "omit_losing_competitor":
+        loser = next(b for b in dim.candidates if b.values["priority"] == 2)
+        dim.candidates.remove(loser)
+        dim.partitions[1].remove(loser)
+    elif mode == "omit_filtered_candidate":
+        dropped = next(b for b in dim.candidates if b.values["priority"] == 0)
+        dim.candidates.remove(dropped)
+    else:
+        target = dim.candidates[0]
+        target.identity = (*target.identity[:-1], 999999)
+    return ev
+
+_cli.run_phase2 = _tampered_run_phase2
+"""
+    (case.root / "sitecustomize.py").write_text(hook)
+    existing = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", f"{case.root}{os.pathsep}{existing}" if existing else str(case.root))
+
+    failed = case.cli(*flags, fact=fact_arg, out="review.duckdb")
+    assert failed.returncode == 4 and not failed.stderr, (failed.stdout, failed.stderr)
+    assert failed.stdout.startswith(expected_phase1)
+    assert "\nMetadata " in failed.stdout and failed.stdout.endswith("\nCHECK_C\n")
+    assert "Cohort" not in failed.stdout and "Unexplained" not in failed.stdout
+    assert "Check B: passed" not in failed.stdout and "Check C: passed" not in failed.stdout
+    assert not case.out.exists() and not list(case.root.glob(".tieout-*"))

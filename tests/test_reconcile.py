@@ -23,11 +23,11 @@ def dump_artifact(path):
     keys = {"meta": "key", "sources": "side, source_id", "cohort": "cohort_id", "fact_delta": "fact_id", "evidence": "fact_id", "partitions": "partition_id"}
     with connect(str(path), read_only=True) as db:
         return {table: db.execute(f"SELECT * FROM {table} ORDER BY {key}").fetchall() for table, key in keys.items()}
-def compare_threads(case, *extra):
+def compare_threads(case, *extra, **kwargs):
     runs = []
     for threads in ("1", "4"):
         case.out.unlink(missing_ok=True)
-        r = case.cli("--threads", threads, *extra, out=case.out, raw=True)
+        r = case.cli("--threads", threads, *extra, out=case.out, raw=True, **kwargs)
         runs.append((r.returncode, r.stdout, r.stderr, dump_artifact(case.out) if case.out.exists() else None))
     assert runs[0] == runs[1]
     return runs[0]

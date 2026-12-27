@@ -110,6 +110,63 @@ def test_v19_parquet(case):
     assert f"physical_identity={('sales', path.name, 1)!r}" in shown.stdout
 
 
+@pytest.mark.parametrize("layout", ["parquet_dim", "parquet_both"])
+def test_cli_parquet_dedupe_and_filtered_candidates_end_to_end(case, layout):
+    case.execute("""
+        create or replace table orders(id int, customer int, region varchar, amount decimal(12,2));
+        insert into orders values (10, 1, 'East', 25.00), (20, 2, 'South', 10.00);
+        create or replace table addresses(aid int, customer int, label varchar, priority int);
+        insert into addresses values (101, 1, 'East', 1), (102, 1, 'West', 2), (103, 1, 'Dropped', 0), (104, 2, 'South', 1);
+    """)
+    addr_path = case.root / "addresses.parquet"
+    ord_path = case.root / "orders.parquet"
+    with connect(str(case.db), read_only=True) as db:
+        db.sql("SELECT * FROM addresses ORDER BY rowid").write_parquet(str(addr_path))
+        if layout == "parquet_both":
+            db.sql("SELECT * FROM orders ORDER BY rowid").write_parquet(str(ord_path))
+
+    fact_rel = "pq_orders" if layout == "parquet_both" else "orders"
+    fact_arg = f"{fact_rel}.id"
+    flags = ["--parquet", f"pq_addresses={addr_path}"]
+    if layout == "parquet_both":
+        flags.extend(["--parquet", f"pq_orders={ord_path}"])
+
+    tpl = (
+        "with picked as ("
+        "select customer, label from pq_addresses where priority >= 1 "
+        "qualify row_number() over (partition by customer order by priority {order}) = 1"
+        f") select a.label as region, sum(o.amount) as revenue from {fact_rel} o "
+        "join picked a on o.customer = a.customer group by a.label"
+    )
+    old_sql, new_sql = tpl.format(order="asc"), tpl.format(order="desc")
+    case.queries(old_sql, new_sql)
+
+    watched = [case.db, addr_path, *([ord_path] if layout == "parquet_both" else [])]
+    before = [p.read_bytes() for p in watched]
+    run = case.cli(*flags, fact=fact_arg, out="review.duckdb")
+    assert run.returncode == 1 and not run.stderr, (run.stdout, run.stderr)
+    assert "Phase 1 summary: changes detected\nCheck A: passed\n" in run.stdout
+    assert "Changed facts 1\n" in run.stdout and "Check B: passed\nCheck C: passed\n" in run.stdout
+    assert f"'{fact_rel}': (2," in run.stdout and "'pq_addresses': (4," in run.stdout
+    assert [p.read_bytes() for p in watched] == before and case.out.exists()
+
+    review_bytes = case.out.read_bytes()
+    shown = case.show(10)
+    assert shown.returncode == 0 and not shown.stderr and case.out.read_bytes() == review_bytes
+    expected_fact = (fact_rel, ord_path.name, 0) if layout == "parquet_both" else ("orders", 0)
+    assert f"physical_identity={expected_fact!r}" in shown.stdout
+    for row_num in (0, 1, 2):
+        assert f"physical_identity={('pq_addresses', addr_path.name, row_num)!r}" in shown.stdout
+    assert "Competitor:" in shown.stdout and "rank=1" in shown.stdout and "rank=2" in shown.stdout
+    assert "Filtered:" in shown.stdout and "truth='FALSE'" in shown.stdout
+
+    case.queries(old_sql, old_sql)
+    same = case.cli(*flags, fact=fact_arg)
+    assert same.returncode == 0 and not same.stderr
+    assert "Phase 1 summary: identical\nCheck A: passed\n" in same.stdout
+    assert "Changed facts 0\n" in same.stdout and "Check B: passed\nCheck C: passed\n" in same.stdout
+
+
 @pytest.mark.parametrize("column", ["file_row_number", "FILE_ROW_NUMBER", "rowid", "RowId"])
 @pytest.mark.parametrize("empty", [False, True])
 def test_snapshot_rejects_parquet_shadowed_identity(case, column, empty):
