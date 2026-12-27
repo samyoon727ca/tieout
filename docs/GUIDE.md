@@ -62,7 +62,7 @@ test "$status" -eq 1
 tieout show review.duckdb --fact 10482
 ```
 
-For your own SQL, use a fresh output path. See the README for all exit codes and options, including local Parquet registration and the default budget of 5,000,000 retained evidence rows. [README.md](../README.md#compare-your-own-sql) · [src/tieout/cli.py:20](../src/tieout/cli.py#L20)
+For your own SQL, use a fresh output path. See the README for exit codes and common options, including local Parquet registration and the default budget of 5,000,000 retained evidence rows. Run `tieout --help` for all comparison options, including `--threads`. [README.md](../README.md#compare-your-own-sql) · [src/tieout/cli.py:16](../src/tieout/cli.py#L16)
 
 ```sh
 tieout before.sql after.sql --db snapshot.duckdb --fact orders.id \
@@ -110,5 +110,5 @@ Verification covers the supplied snapshot and the tested SQL fixtures and genera
 
 - **Evidence scope.** Saved reviews support inspection of changed facts. The charter defers independent artifact re-verification and general tracing backward through multiple joins. [src/tieout/core/reconcile.py:370](../src/tieout/core/reconcile.py#L370) · [CHARTER.md:205](../CHARTER.md#L205) · [CHARTER.md:226](../CHARTER.md#L226)
 - **Scale and SQL coverage.** Phase 1 fetches rows in batches and keeps the result rows and contribution maps in memory. The charter leaves remote warehouses, broader SQL such as `HAVING` and `UNION ALL`, and dbt manifest integration outside Milestone 1. [src/tieout/core/phase1.py:128](../src/tieout/core/phase1.py#L128) · [src/tieout/core/phase1.py:298](../src/tieout/core/phase1.py#L298) · [CHARTER.md:390](../CHARTER.md#L390)
-- **Output filesystem.** Review and demo publication require hard-link support in the destination filesystem. If a concurrent write prevents the demo from fully rolling back, staged files can remain in the demo directory. [src/tieout/core/reconcile.py:320](../src/tieout/core/reconcile.py#L320) · [src/tieout/example.py:125](../src/tieout/example.py#L125) · [README.md](../README.md#run-the-96320-refactor-demo)
+- **Output filesystem.** Review and demo publication require hard-link support in the destination filesystem. If rollback moves a concurrent writer's replacement file and cannot restore it, look for that file under `demo/.tieout-*/` with its original filename. [src/tieout/core/reconcile.py:320](../src/tieout/core/reconcile.py#L320) · [src/tieout/example.py:88](../src/tieout/example.py#L88) · [src/tieout/example.py:125](../src/tieout/example.py#L125) · [README.md:24](../README.md#L24)
 - **Optional CI runner.** The workflow points to a setup guide for the Foreman runner selected with `CI_RUNS_ON`. That setup guide is absent from this checkout. [.github/workflows/ci.yml:17](../.github/workflows/ci.yml#L17)
