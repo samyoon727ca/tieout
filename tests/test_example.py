@@ -12,6 +12,7 @@ import pytest
 from test_reconcile import dump_artifact
 
 from tieout import cli
+from tieout.core.snapshot import connect
 from tieout.example import refactor
 
 FLAGS = ("--fact", "orders.order_id", "--measure", "revenue", "--by", "region", "--unit", "$")
@@ -269,3 +270,97 @@ def test_example_symlink_race(tmp_path, monkeypatch, capsys, probe):
     assert cli.main() == 2 and capsys.readouterr() == ("", "OUTPUT_EXISTS\n")
     assert not escaped.exists() and not escaped.is_symlink() and link.readlink() == escaped
     assert {p.name for p in demo.iterdir()} == {"keep.txt", "old.sql"} and (demo / "keep.txt").read_text() == "ok"
+
+
+@pytest.mark.parametrize("layout", ["parquet_dim", "parquet_both"])
+def test_refactor_demo_parquet_parity_and_check_c_exit_4(tmp_path, layout, monkeypatch):
+    tieout_bin = str(Path(sys.executable).with_name("tieout"))
+    demo = tmp_path / "demo"
+    gen = subprocess.run([tieout_bin, "example", "refactor", str(demo)], capture_output=True, text=True, timeout=30, check=False)
+    assert gen.returncode == 0 and not gen.stdout and not gen.stderr
+
+    old_sql = (demo / "old.sql").read_text()
+    new_sql = (demo / "new.sql").read_text()
+    export = ["addresses"] if layout == "parquet_dim" else ["orders", "addresses", "channels"]
+    flags = []
+    with connect(str(demo / "snap.duckdb"), read_only=True) as db:
+        for table in export:
+            path = demo / f"{table}.parquet"
+            db.sql(f"SELECT * FROM {table} ORDER BY rowid").write_parquet(str(path))
+            flags.extend(["--parquet", f"pq_{table}={path}"])
+            old_sql = old_sql.replace(f"FROM {table}", f"FROM pq_{table}")
+            new_sql = new_sql.replace(f"FROM {table}", f"FROM pq_{table}").replace(f"JOIN {table}", f"JOIN pq_{table}")
+
+    pq_old, pq_new = demo / "pq_old.sql", demo / "pq_new.sql"
+    pq_old.write_text(old_sql)
+    pq_new.write_text(new_sql)
+    fact_arg = "pq_orders.order_id" if layout == "parquet_both" else "orders.order_id"
+    review = demo / "review.duckdb"
+    base_cmd = [tieout_bin, str(pq_old), str(pq_new), "--db", str(demo / "snap.duckdb"),
+                "--fact", fact_arg, "--measure", "revenue", "--by", "region", "--unit", "$", *flags]
+
+    run = subprocess.run([*base_cmd, "--out", str(review)], cwd=demo, capture_output=True, text=True, timeout=60, check=False)
+    assert run.returncode == 1 and not run.stderr, (run.stdout, run.stderr)
+    for expected_line in (
+        "Phase 1 summary: changes detected",
+        "Check A: passed",
+        "Net $0.00",
+        "Gross $96,320.00",
+        "Changed facts 112",
+        "Structural-only facts 0",
+        "Unexplained $0.00 (0 facts)",
+        "Check B: passed",
+        "Check C: passed",
+        "Offset: Cohort 1 and Cohort 2 have opposite group vectors",
+        "Offset: Cohort 3 and Cohort 4 have opposite group vectors",
+    ):
+        assert expected_line in run.stdout
+    assert run.stdout.count("\nCohort ") == 4 and review.is_file()
+
+    review_bytes = review.read_bytes()
+    expected_fact0 = ("pq_orders", "orders.parquet", 0) if layout == "parquet_both" else ("orders", 0)
+    show_move = subprocess.run([tieout_bin, "show", str(review), "--fact", "10482"], cwd=demo, capture_output=True, text=True, timeout=30, check=False)
+    assert show_move.returncode == 0 and not show_move.stderr and review.read_bytes() == review_bytes
+    assert "Fact 10482: cohort=4 gross=$612.00 shape=transfer_1_to_1" in show_move.stdout
+    assert f"physical_identity={expected_fact0!r}" in show_move.stdout
+    assert f"physical_identity={('pq_addresses', 'addresses.parquet', 0)!r}" in show_move.stdout
+    assert f"physical_identity={('pq_addresses', 'addresses.parquet', 1)!r}" in show_move.stdout
+
+    show_filtered = subprocess.run([tieout_bin, "show", str(review), "--fact", "11000"], cwd=demo, capture_output=True, text=True, timeout=30, check=False)
+    assert show_filtered.returncode == 0 and not show_filtered.stderr
+    assert "Filtered:" in show_filtered.stdout
+    assert f"physical_identity={('pq_addresses', 'addresses.parquet', 2)!r}" in show_filtered.stdout
+
+    same = subprocess.run(
+        [tieout_bin, str(pq_old), str(pq_old), "--db", str(demo / "snap.duckdb"),
+         "--fact", fact_arg, "--measure", "revenue", "--by", "region", "--unit", "$", *flags],
+        cwd=demo, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert same.returncode == 0 and not same.stderr
+    assert "Phase 1 summary: identical\nCheck A: passed\n" in same.stdout and "Changed facts 0\n" in same.stdout
+
+    expected_phase1 = run.stdout.split("Unexplained ")[0]
+    review.unlink()
+    hook_dir = tmp_path / "hook"
+    hook_dir.mkdir()
+    (hook_dir / "sitecustomize.py").write_text(
+        "import tieout.cli as _cli\n"
+        "_real = _cli.run_phase2\n"
+        "def _tamper(old, left, new, right, summary, limit=5_000_000):\n"
+        "    ev = _real(old, left, new, right, summary, limit)\n"
+        "    dim = ev.old.stages[0].operation\n"
+        "    loser = next(b for b in dim.candidates if b.values['address_id'] == 91)\n"
+        "    dim.candidates.remove(loser)\n"
+        "    dim.partitions[1].remove(loser)\n"
+        "    return ev\n"
+        "_cli.run_phase2 = _tamper\n"
+    )
+    existing = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", f"{hook_dir}{os.pathsep}{existing}" if existing else str(hook_dir))
+    failed = subprocess.run([*base_cmd, "--out", str(review)], cwd=demo, capture_output=True, text=True, timeout=60, check=False)
+    assert failed.returncode == 4 and not failed.stderr, (failed.stdout, failed.stderr)
+    assert failed.stdout.startswith(expected_phase1)
+    assert "\nMetadata " in failed.stdout and failed.stdout.endswith("\nCHECK_C\n")
+    assert "Cohort" not in failed.stdout and "Unexplained" not in failed.stdout
+    assert "Check B: passed" not in failed.stdout and "Check C: passed" not in failed.stdout
+    assert not review.exists() and not list(demo.glob(".tieout-*"))

@@ -23,12 +23,16 @@ def dump_artifact(path):
     keys = {"meta": "key", "sources": "side, source_id", "cohort": "cohort_id", "fact_delta": "fact_id", "evidence": "fact_id", "partitions": "partition_id"}
     with connect(str(path), read_only=True) as db:
         return {table: db.execute(f"SELECT * FROM {table} ORDER BY {key}").fetchall() for table, key in keys.items()}
-def compare_threads(case, *extra):
+def compare_threads(case, *extra, show_fact=None, **kwargs):
     runs = []
     for threads in ("1", "4"):
         case.out.unlink(missing_ok=True)
-        r = case.cli("--threads", threads, *extra, out=case.out, raw=True)
-        runs.append((r.returncode, r.stdout, r.stderr, dump_artifact(case.out) if case.out.exists() else None))
+        r = case.cli("--threads", threads, *extra, out=case.out, raw=True, **kwargs)
+        inspection = None
+        if show_fact is not None:
+            shown = case.show(show_fact, review=case.out, raw=True)
+            inspection = (shown.returncode, shown.stdout, shown.stderr)
+        runs.append((r.returncode, r.stdout, r.stderr, dump_artifact(case.out) if case.out.exists() else None, inspection))
     assert runs[0] == runs[1]
     return runs[0]
 def changed(case, out=None):
@@ -158,7 +162,7 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     old = "with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by created desc)=1) select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer group by a.label"
     new = old.replace("created", "updated").replace("active=true", "active=true and eligible=true").replace("group by", "left join copies c on o.customer=c.customer where o.status = 'ok' group by")
     case.queries(old, new)
-    status, report, err, tables = compare_threads(case, "--unit", "$")
+    status, report, err, tables, _ = compare_threads(case, "--unit", "$")
     assert status == 1 and not err and len(tables["cohort"]) == report.count(b"\nCohort ") == 4 and json.loads(dict(tables["meta"])["offsets"]) == [[1, 2], [3, 4]] and report.count(b"Offset:") == 2
     before, s1 = case.out.read_bytes(), case.show(10482)
     assert s1.returncode == 0 and not s1.stderr and case.out.read_bytes() == before
