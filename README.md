@@ -4,6 +4,7 @@ Tieout compares what each fact contributes to two SQL queries on the same local
 snapshot. It shows moves between groups, lost rows and duplicate contributions
 even when every grouped total matches.
 
+[Repository guide](docs/GUIDE.md)
 ## Install from a checkout
 
 Use Python 3.11 or 3.12. Prepare the environment with the pinned runtime
