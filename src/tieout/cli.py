@@ -81,7 +81,10 @@ def main() -> int:
         print(format_summary(summary, args.unit or ""))
         if result is not None:
             print(rec.format_reconciliation(summary, result, args.unit or ""))
-        print("Metadata", VERSIONS, fingerprints)
+        tieout_version, duckdb_version, sqlglot_version = VERSIONS
+        print(f"Metadata Tieout {tieout_version} DuckDB {duckdb_version} sqlglot {sqlglot_version}")
+        for name, (rows, digest) in fingerprints.items():
+            print(f"Relation {name} rows={rows} fingerprint={digest}")
         if failure:
             print(failure)
             return failure.exit_code

@@ -244,6 +244,52 @@ def test_show_accepts_version_suffixes(case):
     assert "Fact 10:" in shown.stdout
 
 
+def test_show_roundtrips_v4_and_v5_reviews(case):
+    case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
+    changed(case, case.out)
+    legacy = case.root / "legacy.duckdb"
+    legacy.write_bytes(case.out.read_bytes())
+    with connect(str(legacy)) as db:
+        db.execute("UPDATE meta SET value='4' WHERE key='schema_version'")
+        db.execute("UPDATE meta SET value=? WHERE key='summary'", [json.dumps({
+            "gross": 0, "net": 0, "changed_facts": 1, "groups": [["a", 0], [None, 0]],
+        })])
+
+    v5, v4 = case.show(20, raw=True), case.show(20, review=legacy, raw=True)
+    assert v5.returncode == v4.returncode == 0 and v5.stderr == v4.stderr == b""
+    assert v5.stdout == v4.stdout and v5.stdout.startswith(b"Fact 20:")
+
+
+def test_show_validates_v5_summary(case):
+    case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
+    changed(case, case.out)
+    summary = json.loads(dict(dump_artifact(case.out)["meta"])["summary"])
+    first, last = summary["group_transitions"]
+    invalid_summaries = [
+        {k: v for k, v in summary.items() if k != "group_transitions"},
+        {k: v for k, v in summary.items() if k != "outputs_equal"},
+        dict(summary, outputs_equal=True),
+        dict(summary, outputs_equal=0),
+        dict(summary, group_transitions=[last, first]),
+        dict(summary, group_transitions=[first, first]),
+        dict(summary, group_transitions=[first]),
+        *(dict(summary, group_transitions=[first, [None, old, new]]) for old, new in (
+            ([1, None], [False, None]),
+            ([True, False], [False, None]),
+            ([True, 0.0], [False, None]),
+            ([True, None], [False, 0]),
+            ([False, None], [False, None]),
+            ([True, 1], [False, None]),
+        )),
+    ]
+    for bad in invalid_summaries:
+        invalid(case, 20, "UPDATE meta SET value=? WHERE key='summary'", [[json.dumps(bad)]])
+    with connect(str(case.out)) as db:
+        db.execute("UPDATE meta SET value=? WHERE key='summary'", [json.dumps(summary)])
+    for version in ("6", "5.0"):
+        invalid(case, 20, "UPDATE meta SET value=? WHERE key='schema_version'", [[version]])
+
+
 def test_unsupported_link(case, monkeypatch):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
     assert (run := case.cli(out="good.duckdb")).returncode == 1 and not run.stderr and run.stdout.startswith("Phase 1 summary: changes detected\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout and (case.root / "good.duckdb").is_file() and (sh := case.show(20, review="good.duckdb")).returncode == 0 and not sh.stderr and sh.stdout.startswith("Fact 20:")
