@@ -362,8 +362,9 @@ def test_unsupported_link(case, monkeypatch):
 @pytest.mark.parametrize("setting", SETTINGS)
 def test_show_fence_propagates_exit_6(tmp_path, monkeypatch, capsys, selector, setting):
     setup = str(tmp_path / "setup.duckdb")
+    rows = ", ".join(f"('{s}', '{'true' if s == setting else 'false'}')" for s in SETTINGS)
     with connect(setup) as db:
-        db.execute(f"CREATE MACRO duckdb_settings() AS TABLE SELECT '{setting}' AS name, 'true' AS value")
+        db.execute(f"CREATE MACRO duckdb_settings() AS TABLE SELECT * FROM (VALUES {rows}) AS t(name, value)")
     monkeypatch.setattr(core, "connect", partial(connect, setup))
     monkeypatch.setattr(sys, "argv", ["tieout", "show", setup, *selector])
     assert cli.main() == 6 and capsys.readouterr() == ("", "EXTENSIONS\n")
