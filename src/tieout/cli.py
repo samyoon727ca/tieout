@@ -15,7 +15,7 @@ from .example import refactor
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        allow_abbrev=False, epilog="Also available: tieout show REVIEW --fact ID and tieout example refactor DIR."
+        allow_abbrev=False, epilog="Also available: tieout show REVIEW (--fact ID | --cohort NAME) and tieout example refactor DIR."
     )
     parser.add_argument("sql", nargs=2)
     for flag in ("db", "fact", "measure", "by", "out", "unit"):
@@ -33,9 +33,11 @@ def main() -> int:
         if sys.argv[1:2] == ["show"]:
             show = argparse.ArgumentParser(prog="tieout show", allow_abbrev=False, epilog="To compare a SQL file named show, use ./show.")
             show.add_argument("review")
-            show.add_argument("--fact", required=True)
+            selector = show.add_mutually_exclusive_group(required=True)
+            selector.add_argument("--fact", metavar="ID", help="inspect stored evidence for one changed fact")
+            selector.add_argument("--cohort", metavar="NAME", help="list changed fact IDs in a numbered cohort")
             args = show.parse_args(sys.argv[2:])
-            print(rec.show_fact(args.review, args.fact))
+            print(rec.show_fact(args.review, args.fact) if args.fact is not None else rec.show_cohort(args.review, args.cohort))
             return 0
         args = parser.parse_args()
         if not re.fullmatch(rf"{NAME}\.{NAME}", args.fact) or args.evidence_budget < 0 or not args.measure or args.by.lower() == args.measure.lower():

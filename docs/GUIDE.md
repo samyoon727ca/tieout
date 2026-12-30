@@ -17,7 +17,7 @@ The charter's six Milestone 1 deliverables now run through the installed command
 5. Phase 1 compares every fact and group pair that appears on either side, even when the original outputs agree. A change in any part of the contribution state counts. For the numeric ledger, an absent or NULL amount contributes zero. Net adds all signed changes. Gross adds the larger of each fact's total gains and total losses across groups, so moving $100 between groups contributes $100 gross. A changed fact with zero gross counts as structural-only. The report gives a separate `Grouped output: identical` or `Grouped output: differs` verdict. Each group from either query gets an old → new transition at the common scale and selected unit, followed by its signed delta. The transition distinguishes `absent`, an all-NULL SUM shown as `NULL`, and zero. String keys are quoted, and the NULL key sorts last. [src/tieout/core/phase1.py:277](../src/tieout/core/phase1.py#L277) · [src/tieout/core/phase1.py:344](../src/tieout/core/phase1.py#L344)
 6. Phase 2 fetches changed facts and all candidates for their relevant lookup keys across both queries. It replays joins and filters from the original rows, tracking where copies drop out and which rows contribute to each output. Check B rebuilds the changed facts' contribution states from their final rows and compares them with Phase 1. Check C enforces the physical identity format for each relation and checks the captured filename for Parquet. It re-reads changed facts and all candidates for their lookup keys from the same open snapshot. It caps each verification query at one row more than the trace claims to detect omissions. It compares identities and values in batches of up to 2,048 rows, including filtered rows and losing dedupe competitors. For a lookup relation shared across roles or query sides, it verifies the combined set of candidates. It also checks predicate order, deduplication ranks and winners, stage lineage and outcomes, and terminal projections. [src/tieout/core/replay.py:56](../src/tieout/core/replay.py#L56) · [src/tieout/core/replay.py:302](../src/tieout/core/replay.py#L302) · [src/tieout/core/replay.py:337](../src/tieout/core/replay.py#L337) · [src/tieout/core/replay.py:143](../src/tieout/core/replay.py#L143) · [src/tieout/core/replay.py:410](../src/tieout/core/replay.py#L410) · [src/tieout/core/replay.py:428](../src/tieout/core/replay.py#L428) · [src/tieout/core/replay.py:462](../src/tieout/core/replay.py#L462)
 7. Reconciliation checks both traces against the original query bindings, which record the resolved SQL structure and the snapshot it was resolved against. It groups facts with the same kind of movement and supporting evidence into cohorts, then checks that they account for the full gross and every changed fact, including zero-gross changes. The command prints the ledger, cohorts and any opposing group movements, plus labeled Tieout, DuckDB and sqlglot versions. The metadata lists each referenced relation's row count and fingerprint in relation name order. A Check C failure preserves the Phase 1 summary, prints `CHECK_C`, and exits 4. Exhausting the evidence budget preserves the same summary, prints an incomplete-evidence message, and exits 5. Both failures withhold the cohorts and review file. [src/tieout/cli.py:53](../src/tieout/cli.py#L53) · [src/tieout/cli.py:64](../src/tieout/cli.py#L64) · [src/tieout/cli.py:85](../src/tieout/cli.py#L85) · [src/tieout/cli.py:88](../src/tieout/cli.py#L88) · [src/tieout/core/reconcile.py:289](../src/tieout/core/reconcile.py#L289) · [src/tieout/core/reconcile.py:303](../src/tieout/core/reconcile.py#L303) · [src/tieout/core/replay.py:26](../src/tieout/core/replay.py#L26)
-8. After successful reconciliation, `--out` publishes a new DuckDB review file atomically. It holds the comparison contract, original SQL and source spans, changed facts, cohorts and evidence, with candidate partitions shared across facts. `tieout show` opens the file read-only and displays the stored evidence for one changed fact. It validates review schema versions 4 and 5, accepts tool version suffixes such as release candidate markers, and checks source text and coordinates against the original SQL saved in the file. Inspection reads that SQL as text. [src/tieout/core/reconcile.py:337](../src/tieout/core/reconcile.py#L337) · [src/tieout/core/reconcile.py:367](../src/tieout/core/reconcile.py#L367)
+8. After successful reconciliation, `--out` publishes a new DuckDB review file atomically. It holds the comparison contract, original SQL and source spans, changed facts, cohorts and evidence, with candidate partitions shared across facts. `tieout show` opens the file read-only to list the changed fact IDs in a numbered cohort (`--cohort NAME`) or display the stored evidence for one changed fact (`--fact ID`). It validates review schema versions 4 and 5, accepts tool version suffixes such as release candidate markers, and checks source text and coordinates against the original SQL saved in the file. Inspection reads that SQL as text. [src/tieout/core/reconcile.py:339](../src/tieout/core/reconcile.py#L339) · [src/tieout/core/reconcile.py:378](../src/tieout/core/reconcile.py#L378) · [src/tieout/core/reconcile.py:417](../src/tieout/core/reconcile.py#L417) · [src/tieout/core/reconcile.py:460](../src/tieout/core/reconcile.py#L460)
 
    New reviews use `tieout.review` schema v5. In `meta.summary`, `outputs_equal` records the grouped-output verdict and `group_transitions` lists `[group_key, old, new]` entries in report order, including unchanged groups. Each side is `[present, units]`, using exact integer units at the contract scale. An absent group is `[false, null]`, an all-NULL SUM is `[true, null]`, and a present zero is `[true, 0]`. Present COUNT outputs use nonnegative integers. JSON `null` represents the NULL group key. The summary also holds gross, net, changed-fact count and signed group deltas. Legacy v4 reviews carry only those ledger fields in the summary. [src/tieout/core/reconcile.py:71](../src/tieout/core/reconcile.py#L71) · [src/tieout/core/reconcile.py:337](../src/tieout/core/reconcile.py#L337)
 
@@ -51,17 +51,33 @@ python -m pip install --upgrade pip setuptools wheel '.[test]'
 python -m pip install --no-index --no-deps --no-build-isolation .
 ```
 
-`tieout example refactor DIR` creates two queries, two snapshots, and an aggregate test from synthetic data. Use a disposable directory for the demo. The first comparison finds 112 changed orders and $96,320 in gross movement even though all four regional totals match. The full README demo also runs a self-comparison (exit 0) and a harmful-tie comparison (exit 3). [README.md](../README.md#run-the-96320-refactor-demo) · [src/tieout/example.py:105](../src/tieout/example.py#L105) · [tests/test_example.py:177](../tests/test_example.py#L177)
+`tieout example refactor DIR` creates two queries, two snapshots, and an aggregate test from synthetic data. Use a disposable directory for the demo. The read-only aggregate test passes (`True`) because all four regional totals match, while Tieout finds 112 changed orders and $96,320 in gross movement, lists cohort 4's fact IDs, and inspects the first returned order. The full README demo also runs a self-comparison (exit 0) and a harmful-tie comparison (exit 3). [README.md](../README.md#run-the-96320-refactor-demo) · [src/tieout/example.py:105](../src/tieout/example.py#L105) · [tests/test_example.py:177](../tests/test_example.py#L177)
 
 ```sh
 tieout example refactor demo
 cd demo
 
+python - <<'PY'
+from pathlib import Path
+import duckdb
+
+con = duckdb.connect("snap.duckdb", read_only=True, config={
+    "autoinstall_known_extensions": "false",
+    "autoload_known_extensions": "false",
+    "allow_community_extensions": "false",
+})
+assert con.execute(Path("aggregate_test.sql").read_text()).fetchall() == [(True,)]
+con.close()
+PY
+
 status=0
 tieout old.sql new.sql --db snap.duckdb --fact orders.order_id \
     --measure revenue --by region --unit '$' --out review.duckdb || status=$?
 test "$status" -eq 1
-tieout show review.duckdb --fact 10482
+
+tieout show review.duckdb --cohort 4
+fact_id=$(tieout show review.duckdb --cohort 4 | sed -n '1p')
+tieout show review.duckdb --fact "$fact_id"
 ```
 
 For your own SQL, use `--parquet NAME=FILE` to register each local Parquet relation and `--evidence-budget ROWS` to set the retained-evidence limit, which defaults to 5,000,000 rows. Give `--out` a fresh path if you want a review file. Run `tieout --help` for all comparison options, including `--threads`. [README.md](../README.md#compare-your-own-sql) · [src/tieout/cli.py:16](../src/tieout/cli.py#L16)
@@ -71,7 +87,7 @@ tieout before.sql after.sql --db snapshot.duckdb --fact orders.id \
     --by region --measure revenue --out review.duckdb
 ```
 
-Inspect a changed fact with `tieout show REVIEW.duckdb --fact ID`. Successful inspection and demo generation exit 0. The table covers the comparison exit codes and input errors across the commands. [src/tieout/cli.py:27](../src/tieout/cli.py#L27) · [src/tieout/cli.py:33](../src/tieout/cli.py#L33) · [src/tieout/cli.py:88](../src/tieout/cli.py#L88) · [src/tieout/core/replay.py:22](../src/tieout/core/replay.py#L22) · [CHARTER.md:230](../CHARTER.md#L230)
+List a cohort's fact IDs with `tieout show REVIEW.duckdb --cohort NAME` or inspect one changed fact with `tieout show REVIEW.duckdb --fact ID`. Successful inspection and demo generation exit 0. The table covers the comparison exit codes and input errors across the commands. [src/tieout/cli.py:27](../src/tieout/cli.py#L27) · [src/tieout/cli.py:33](../src/tieout/cli.py#L33) · [src/tieout/cli.py:90](../src/tieout/cli.py#L90) · [src/tieout/core/replay.py:22](../src/tieout/core/replay.py#L22) · [CHARTER.md:230](../CHARTER.md#L230)
 
 | Exit | Meaning |
 | --- | --- |

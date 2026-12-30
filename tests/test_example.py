@@ -206,7 +206,45 @@ with duckdb.connect('snap.duckdb', read_only=True, config=flags) as db:
     review, expected = demo / "review.duckdb", expected_review({s: original[f"{s}.sql"].decode() for s in ("old", "new")})
     assert dump_artifact(review) == expected
     before_show = review.read_bytes()
-    assert run([tieout, "show", "review.duckdb", "--fact", "10482"], 0) == expected_inspection(expected) and review.read_bytes() == before_show
+    expected_cohorts = {
+        "1": range(13000, 13009),
+        "2": range(12000, 12014),
+        "3": range(11000, 11052),
+        "4": range(10482, 10519),
+    }
+    listed = {}
+    for cid, ids in expected_cohorts.items():
+        listed[cid] = run([tieout, "show", "review.duckdb", "--cohort", cid], 0)
+        assert listed[cid] == "".join(f"{fid}\n" for fid in ids).encode()
+        assert review.read_bytes() == before_show
+    all_ids = [int(line) for raw in listed.values() for line in raw.decode().splitlines()]
+    assert len(all_ids) == len(set(all_ids)) == 112
+    first_cohort4 = listed["4"].decode().splitlines()[0]
+    assert first_cohort4 == "10482"
+    assert run([tieout, "show", "review.duckdb", "--fact", first_cohort4], 0) == expected_inspection(expected) and review.read_bytes() == before_show
+
+    for threads in ("1", "4"):
+        threaded = tmp_path / f"review_t{threads}.duckdb"
+        assert run([tieout, "old.sql", "new.sql", "--db", "snap.duckdb", *FLAGS, "--threads", threads, "--out", str(threaded)], 1) == report(True)
+        threaded_before = threaded.read_bytes()
+        for cid, expected_bytes in listed.items():
+            assert run([tieout, "show", str(threaded), "--cohort", cid], 0) == expected_bytes
+        assert threaded.read_bytes() == threaded_before
+
+    for unknown in ("5", "99"):
+        assert run([tieout, "show", "review.duckdb", "--cohort", unknown], 2, stderr=b"COHORT_NOT_FOUND\n") == b""
+    for invalid_name in ("0", "-1", "04", "abc", "Cohort 4", ""):
+        assert run([tieout, "show", "review.duckdb", "--cohort", invalid_name], 2, stderr=b"CONTRACT\n") == b""
+    for bad_args, needle in (
+        (["review.duckdb"], b"one of the arguments --fact --cohort is required"),
+        (["review.duckdb", "--fact", "10482", "--cohort", "4"], b"not allowed with argument"),
+        (["review.duckdb", "--cohort", "4", "--fact", "10482"], b"not allowed with argument"),
+    ):
+        bad = subprocess.run([tieout, "show", *bad_args], cwd=demo, env=env, capture_output=True, timeout=30, check=False)
+        assert bad.returncode == 2 and bad.stdout == b"" and needle in bad.stderr, bad
+    assert b"--cohort NAME" in run([tieout, "--help"], 0)
+    assert b"--cohort NAME" in run([tieout, "show", "--help"], 0)
+    assert review.read_bytes() == before_show
     assert run([tieout, "old.sql", "old.sql", "--db", "snap.duckdb", *FLAGS], 0) == report(False)
     tie_line = "Active harmful tie qualify {0}:3:5-3:97 join {0}:7:1-7:47 partition='1' members=[('addresses', 0), ('addresses', 1)] affected facts=37 exposed base value=18420.00\n"
     assert run([tieout, "old.sql", "old.sql", "--db", "snap_ties.duckdb", *FLAGS, "--out", "tied.duckdb"], 3) == (tie_line.format("old") + tie_line.format("new")).encode()

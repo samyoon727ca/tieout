@@ -5,7 +5,8 @@ import re
 import tempfile
 from argparse import Namespace
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -365,9 +366,16 @@ def write_artifact(dest: Path, old: Query, new: Query, summary: Phase1Summary, r
         raise ValueError("OUTPUT_PUBLISH") from error
     except duckdb.Error as error:
         raise ReconcileError("ARTIFACT_WRITE") from error
-def show_fact(review_path: str, raw_fact: str) -> str:
-    if not re.fullmatch(r"-?[0-9]{1,39}", raw_fact) or not -(2**127) <= int(raw_fact) < 2**127:
-        raise ValueError("CONTRACT")
+class Review(NamedTuple):
+    db: duckdb.DuckDBPyConnection
+    meta: dict[str, Any]
+    sources: dict[str, str]
+    by_side: dict[str, list[Source]]
+    bindings: dict[str, tuple[list[str], list[str], Query | None]]
+
+
+@contextmanager
+def open_review(review_path: str) -> Iterator[Review]:
     path = str(local(review_path)).replace("'", "''")
     with connect() as db:
         try:
@@ -401,24 +409,77 @@ def show_fact(review_path: str, raw_fact: str) -> str:
                 projections = [s for s in spans if s.kind == "projection"][-2:]
                 require(len(meta["outputs"][side]) == 2 and group.kind == "column" and measure.kind == "expression" and all(e.start == p.start and sources[span_ref(p)].startswith(sources[span_ref(e)]) for e, p in zip(sorted([group, measure], key=lambda e: e.start), projections, strict=True)))
                 bindings[side] = list(map(span_ref, spans)), [span_ref(group), span_ref(measure)], None
-            sql = "SELECT d.*, e.payload_json, c.gross, c.fact_count, c.movement_shape, c.signature, c.vector_json FROM review.main.fact_delta d FULL JOIN review.main.evidence e USING (fact_id) LEFT JOIN review.main.cohort c USING (cohort_id) WHERE coalesce(d.fact_id, e.fact_id)=?::HUGEINT"
-            for fid, cid, gross, structural, states, deltas, payload, cgross, cfacts, cshape, signature, cvector in db.execute(sql, [raw_fact]).fetchall():
-                payload, vec = json.loads(payload), json.loads(cvector)
-                require(type(fid) is int and fid == (target := int(raw_fact)) and cid >= 1 and payload.keys() == by_side.keys() and all(e[1][2]["form"].startswith(contract["family"] + "_") for e in payload.values()))
-                parts = {pid: json.loads(raw) for pid, raw in db.execute("SELECT * FROM review.main.partitions WHERE partition_id IN (SELECT unnest(?::INT[]))", [[f["partition_id"] for events in payload.values() for k, _, f in events if k == "Lookup"]]).fetchall()}
-                ev = explain(target, payload, scale, parts.__getitem__, {}, contract["fact"].lower().split(".")[0], bindings)
-                shapes = {ev.movement_shape}
-                if ev.movement_shape == "transfer_1_to_1":
-                    # Earlier reviews encoded signs in group sort order.
-                    signs = ",".join("-" if d < 0 else "+" for d in ev.group_deltas.values())
-                    shapes.add(f"transfer_1_to_1({signs})")
-                require(bool(ev.group_deltas) and states == _j(ev.payload["states"]) and deltas == _j(list(ev.group_deltas.items())) and cshape in shapes and signature == _j((cshape, ev.categories)) and any(c[0] in PRIMARY for c in ev.categories))
-                require(type(cgross) is str and bool(re.fullmatch(r"0|[1-9][0-9]*", cgross)) and type(cfacts) is int and 1 <= cfacts <= summary["changed_facts"] and (cgross == "0") == (cshape == "structural") and valid_pairs(vec) and bool(vec) and movement_gross(dict(vec)) <= int(cgross) and structural is (gross == "0") and gross == str(ev.gross) and int(gross) <= int(cgross) <= summary["gross"] and (cfacts > 1 or (cgross == gross and dict(vec) == ev.group_deltas)))
-                lines = [f"Fact {fid}: cohort={cid} gross={format_amount(int(gross), scale, unit)} shape={cshape}", *(f"Group {fmt_group(g)} {format_amount(d, scale, unit, signed=True)}" for g, d in ev.group_deltas.items())]
-                for i, side in enumerate(("old", "new"), 1):
-                    extra = [event for k, _, f in payload[side] if k == "Lookup" for event in parts[f["partition_id"]]]
-                    lines.extend([f"Side {side}:", *(f"  {fmt_group(g)} present={p} mult={m} nonnull={n} value={'NULL' if a is None else format_amount(a, scale, unit)}" for g, (p, m, n, a) in ((r[0], r[i]) for r in ev.payload["states"])), *(f"  {k}: {r} {sources[r]!r} " + " ".join(f"{fk}={tuple(v) if fk == 'physical_identity' else v!r}" for fk, v in f.items()) for k, r, f in (*payload[side], *extra))])
-                return "\n".join(lines)
+            yield Review(db, meta, sources, by_side, bindings)
         except (duckdb.Error, ArithmeticError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError) as error:
             raise ValueError("INVALID_ARTIFACT") from error
+
+
+def show_cohort(review_path: str, raw_cohort: str) -> str:
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", raw_cohort):
+        raise ValueError("CONTRACT")
+    cohort_id = int(raw_cohort)
+    if cohort_id >= 2**31:
+        raise ValueError("CONTRACT")
+    with open_review(review_path) as review:
+        cohort = review.db.execute(
+            "SELECT gross, fact_count, movement_shape, vector_json FROM review.main.cohort WHERE cohort_id = ?::INTEGER",
+            [cohort_id],
+        ).fetchone()
+        members = [
+            fid
+            for (fid,) in review.db.execute(
+                "SELECT fact_id FROM review.main.fact_delta WHERE cohort_id = ?::INTEGER ORDER BY fact_id ASC",
+                [cohort_id],
+            ).fetchall()
+        ]
+        if cohort is None:
+            require(not members)
+        else:
+            cgross, cfacts, cshape, cvector = cohort
+            vec = json.loads(cvector)
+            summary = review.meta["summary"]
+            require(
+                type(cgross) is str
+                and bool(re.fullmatch(r"0|[1-9][0-9]*", cgross))
+                and type(cfacts) is int
+                and 1 <= cfacts <= summary["changed_facts"]
+                and int(cgross) <= summary["gross"]
+                and type(cshape) is str
+                and bool(cshape)
+                and (cgross == "0") == (cshape == "structural")
+                and valid_pairs(vec)
+                and bool(vec)
+                and movement_gross(dict(vec)) <= int(cgross)
+                and len(members) == cfacts
+                and all(type(fid) is int for fid in members)
+            )
+            return "\n".join(str(fid) for fid in members)
+    raise ValueError("COHORT_NOT_FOUND")
+
+
+def show_fact(review_path: str, raw_fact: str) -> str:
+    if not re.fullmatch(r"-?[0-9]{1,39}", raw_fact) or not -(2**127) <= int(raw_fact) < 2**127:
+        raise ValueError("CONTRACT")
+    with open_review(review_path) as review:
+        db, meta, sources, by_side, bindings = review
+        contract, summary = meta["contract"], meta["summary"]
+        scale, unit = contract["scale"], contract["unit"]
+        sql = "SELECT d.*, e.payload_json, c.gross, c.fact_count, c.movement_shape, c.signature, c.vector_json FROM review.main.fact_delta d FULL JOIN review.main.evidence e USING (fact_id) LEFT JOIN review.main.cohort c USING (cohort_id) WHERE coalesce(d.fact_id, e.fact_id)=?::HUGEINT"
+        for fid, cid, gross, structural, states, deltas, payload, cgross, cfacts, cshape, signature, cvector in db.execute(sql, [raw_fact]).fetchall():
+            payload, vec = json.loads(payload), json.loads(cvector)
+            require(type(fid) is int and fid == (target := int(raw_fact)) and cid >= 1 and payload.keys() == by_side.keys() and all(e[1][2]["form"].startswith(contract["family"] + "_") for e in payload.values()))
+            parts = {pid: json.loads(raw) for pid, raw in db.execute("SELECT * FROM review.main.partitions WHERE partition_id IN (SELECT unnest(?::INT[]))", [[f["partition_id"] for events in payload.values() for k, _, f in events if k == "Lookup"]]).fetchall()}
+            ev = explain(target, payload, scale, parts.__getitem__, {}, contract["fact"].lower().split(".")[0], bindings)
+            shapes = {ev.movement_shape}
+            if ev.movement_shape == "transfer_1_to_1":
+                # Earlier reviews encoded signs in group sort order.
+                signs = ",".join("-" if d < 0 else "+" for d in ev.group_deltas.values())
+                shapes.add(f"transfer_1_to_1({signs})")
+            require(bool(ev.group_deltas) and states == _j(ev.payload["states"]) and deltas == _j(list(ev.group_deltas.items())) and cshape in shapes and signature == _j((cshape, ev.categories)) and any(c[0] in PRIMARY for c in ev.categories))
+            require(type(cgross) is str and bool(re.fullmatch(r"0|[1-9][0-9]*", cgross)) and type(cfacts) is int and 1 <= cfacts <= summary["changed_facts"] and (cgross == "0") == (cshape == "structural") and valid_pairs(vec) and bool(vec) and movement_gross(dict(vec)) <= int(cgross) and structural is (gross == "0") and gross == str(ev.gross) and int(gross) <= int(cgross) <= summary["gross"] and (cfacts > 1 or (cgross == gross and dict(vec) == ev.group_deltas)))
+            lines = [f"Fact {fid}: cohort={cid} gross={format_amount(int(gross), scale, unit)} shape={cshape}", *(f"Group {fmt_group(g)} {format_amount(d, scale, unit, signed=True)}" for g, d in ev.group_deltas.items())]
+            for i, side in enumerate(("old", "new"), 1):
+                extra = [event for k, _, f in payload[side] if k == "Lookup" for event in parts[f["partition_id"]]]
+                lines.extend([f"Side {side}:", *(f"  {fmt_group(g)} present={p} mult={m} nonnull={n} value={'NULL' if a is None else format_amount(a, scale, unit)}" for g, (p, m, n, a) in ((r[0], r[i]) for r in ev.payload["states"])), *(f"  {k}: {r} {sources[r]!r} " + " ".join(f"{fk}={tuple(v) if fk == 'physical_identity' else v!r}" for fk, v in f.items()) for k, r, f in (*payload[side], *extra))])
+            return "\n".join(lines)
     raise ValueError("FACT_NOT_FOUND")

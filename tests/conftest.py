@@ -58,6 +58,18 @@ class Case:
             cwd=self.root, capture_output=True, text=not raw, timeout=30, check=False,
         )
 
+    def show_cohort(self, cohort, review="review.duckdb", raw=False):
+        return subprocess.run(
+            [str(Path(sys.executable).with_name("tieout")), "show", str(review), "--cohort", str(cohort)],
+            cwd=self.root, capture_output=True, text=not raw, timeout=30, check=False,
+        )
+
+    def show_args(self, *args, raw=False):
+        return subprocess.run(
+            [str(Path(sys.executable).with_name("tieout")), "show", *map(str, args)],
+            cwd=self.root, capture_output=True, text=not raw, timeout=30, check=False,
+        )
+
     def reject(self, status, *extra, **kwargs):
         run = self.cli(*extra, out="review.duckdb", **kwargs)
         assert run.returncode == status, (run.stdout, run.stderr)
