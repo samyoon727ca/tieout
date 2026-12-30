@@ -290,6 +290,22 @@ def test_show_validates_v5_summary(case):
         invalid(case, 20, "UPDATE meta SET value=? WHERE key='schema_version'", [[version]])
 
 
+def test_show_rejects_differing_v5_outputs_without_changed_facts(case):
+    case.execute("create or replace table orders(id int, region varchar, amount int);"
+                 "insert into orders values (1, 'East', 0), (2, 'East', 10)")
+    query = "select region, sum(amount) as revenue from orders where id <= 1 group by region"
+    case.queries(query, query)
+    assert (clean := case.cli(out="review.duckdb")).returncode == 0 and not clean.stderr
+    empty = dump_artifact(case.out)
+    summary = json.loads(dict(empty["meta"])["summary"])
+    assert empty["fact_delta"] == empty["evidence"] == empty["cohort"] == []
+    assert summary == {"gross": 0, "net": 0, "changed_facts": 0, "groups": [["East", 0]],
+                       "outputs_equal": True, "group_transitions": [["East", [True, 0], [True, 0]]]}
+    assert (run := case.show(1)).returncode == 2 and not run.stdout and run.stderr == "FACT_NOT_FOUND\n"
+    tampered = dict(summary, outputs_equal=False, group_transitions=[["East", [True, 0], [False, None]]])
+    invalid(case, 1, "UPDATE meta SET value=? WHERE key='summary'", [[json.dumps(tampered)]])
+
+
 @pytest.mark.parametrize("units", [None, -1], ids=["null", "negative"])
 def test_show_rejects_invalid_v5_count_outputs(case, units):
     old = SIMPLE.replace("sum(amount)", "count(amount)")

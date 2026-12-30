@@ -88,7 +88,8 @@ def validate_summary(summary: Any, version: int, family: str) -> None:
                 require(type(units) is int and units >= 0)
         require(key == group and (old[0] or new[0]) and (new[1] or 0) - (old[1] or 0) == delta)
         outputs_equal &= old == new
-    require(summary["outputs_equal"] == outputs_equal)
+    # Mirrors phase1's OUTPUT_DIVERGENCE: differing outputs require a changed fact.
+    require(summary["outputs_equal"] == outputs_equal and (outputs_equal or summary["changed_facts"] > 0))
 def movement_gross(delta: dict[str | None, int]) -> int:
     return max(sum(d for d in delta.values() if d > 0), -sum(d for d in delta.values() if d < 0))
 def movement_shape(delta: dict[str | None, int]) -> str:
