@@ -28,11 +28,27 @@ look for it in `demo/.tieout-*/`.
 tieout example refactor demo
 cd demo
 
+python - <<'PY'
+from pathlib import Path
+import duckdb
+
+con = duckdb.connect("snap.duckdb", read_only=True, config={
+    "autoinstall_known_extensions": "false",
+    "autoload_known_extensions": "false",
+    "allow_community_extensions": "false",
+})
+assert con.execute(Path("aggregate_test.sql").read_text()).fetchall() == [(True,)]
+con.close()
+PY
+
 status=0
 tieout old.sql new.sql --db snap.duckdb --fact orders.order_id \
     --measure revenue --by region --unit '$' --out review.duckdb || status=$?
 test "$status" -eq 1
-tieout show review.duckdb --fact 10482
+
+tieout show review.duckdb --cohort 4
+fact_id=$(tieout show review.duckdb --cohort 4 | sed -n '1p')
+tieout show review.duckdb --fact "$fact_id"
 
 tieout old.sql old.sql --db snap.duckdb --fact orders.order_id \
     --measure revenue --by region --unit '$'
@@ -43,9 +59,9 @@ tieout old.sql old.sql --db snap_ties.duckdb --fact orders.order_id \
 test "$status" -eq 3
 ```
 
-All four regional totals match. The 37 East-to-West and 52 West-to-East orders offset
+All four regional totals match (`aggregate_test.sql` returns `True`). The 37 East-to-West and 52 West-to-East orders offset
 at $18,420 each way. In North, 14 losses and nine duplications offset at $29,740 per side.
-The 112 changes total $96,320 gross and $0 net. Inspect order 10482 for a $612 move.
+The 112 changes total $96,320 gross and $0 net. Listing cohort 4 starts with order 10482, a $612 move.
 
 ## Compare your own SQL
 

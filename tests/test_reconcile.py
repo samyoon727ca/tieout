@@ -12,7 +12,7 @@ from tieout import cli
 from tieout.core import reconcile as core
 from tieout.core.phase1 import Phase1Summary, State
 from tieout.core.replay import bind_query
-from tieout.core.snapshot import connect
+from tieout.core.snapshot import SETTINGS, connect
 
 
 def bound(ev):
@@ -23,7 +23,7 @@ def dump_artifact(path):
     keys = {"meta": "key", "sources": "side, source_id", "cohort": "cohort_id", "fact_delta": "fact_id", "evidence": "fact_id", "partitions": "partition_id"}
     with connect(str(path), read_only=True) as db:
         return {table: db.execute(f"SELECT * FROM {table} ORDER BY {key}").fetchall() for table, key in keys.items()}
-def compare_threads(case, *extra, show_fact=None, **kwargs):
+def compare_threads(case, *extra, show_fact=None, show_cohorts=(), **kwargs):
     runs = []
     for threads in ("1", "4"):
         case.out.unlink(missing_ok=True)
@@ -32,9 +32,16 @@ def compare_threads(case, *extra, show_fact=None, **kwargs):
         if show_fact is not None:
             shown = case.show(show_fact, review=case.out, raw=True)
             inspection = (shown.returncode, shown.stdout, shown.stderr)
-        runs.append((r.returncode, r.stdout, r.stderr, dump_artifact(case.out) if case.out.exists() else None, inspection))
+        listings = []
+        if show_cohorts:
+            before = case.out.read_bytes()
+            for cid in show_cohorts:
+                listed = case.show_cohort(cid, review=case.out, raw=True)
+                listings.append((listed.returncode, listed.stdout, listed.stderr))
+            assert case.out.read_bytes() == before
+        runs.append((r.returncode, r.stdout, r.stderr, dump_artifact(case.out) if case.out.exists() else None, inspection, tuple(listings)))
     assert runs[0] == runs[1]
-    return runs[0]
+    return runs[0][:5]
 def changed(case, out=None):
     run = case.cli("--unit", "$", out=out)
     assert run.returncode == 1 and not run.stderr and "Phase 1 summary: changes detected\nCheck A: passed\n" in run.stdout and "Check B: passed\nCheck C: passed\n" in run.stdout, (run.stdout, run.stderr)
@@ -123,6 +130,7 @@ def test_offsets_sorting_and_exit_codes(case):
     assert (clean := case.cli("--unit", "$", out="review.duckdb")).returncode == 0 and not clean.stderr and "Unexplained $0.00 (0 facts)\nCheck B: passed\nCheck C: passed\n" in clean.stdout
     assert (empty := dump_artifact(case.out))["cohort"] == [] and empty["fact_delta"] == [] and empty["evidence"] == [] and len(empty["sources"]) > 0
     assert (run := case.show(1)).returncode == 2 and not run.stdout and run.stderr == "FACT_NOT_FOUND\n"
+    assert (miss := case.show_cohort(1)).returncode == 2 and not miss.stdout and miss.stderr == "COHORT_NOT_FOUND\n"
 
 def test_uncovered_zero_gross_and_invariants():
     s = Phase1Summary(2, True, False, {"E": 0}, {"E": 0}, {(1, "E"): State(True, 1, 1, 0)}, {(1, "E"): State(True, 2, 2, 0)}, frozenset({1}), frozenset({1}), {1: 0}, {"E": 0}, 0, 0)
@@ -162,9 +170,12 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     old = "with a as (select customer, label from addresses where active=true qualify row_number() over (partition by customer order by created desc)=1) select a.label as region, sum(o.amount) as revenue from orders o left join a on o.customer=a.customer group by a.label"
     new = old.replace("created", "updated").replace("active=true", "active=true and eligible=true").replace("group by", "left join copies c on o.customer=c.customer where o.status = 'ok' group by")
     case.queries(old, new)
-    status, report, err, tables, _ = compare_threads(case, "--unit", "$")
+    status, report, err, tables, _ = compare_threads(case, "--unit", "$", show_cohorts=(1, 2, 3, 4))
     assert status == 1 and not err and len(tables["cohort"]) == report.count(b"\nCohort ") == 4 and json.loads(dict(tables["meta"])["offsets"]) == [[1, 2], [3, 4]] and report.count(b"Offset:") == 2
     before, s1 = case.out.read_bytes(), case.show(10482)
+    cohorts_before = [case.show_cohort(i, raw=True) for i in range(1, 5)]
+    assert all(r.returncode == 0 and r.stderr == b"" for r in cohorts_before)
+    assert sorted(int(line) for r in cohorts_before for line in r.stdout.decode().splitlines()) == [20, 40, 50, 10482]
     assert s1.returncode == 0 and not s1.stderr and case.out.read_bytes() == before
     assert all(needle in s1.stdout for needle in ("Fact 10482:", "Side old:", "Side new:", "'a.label'", "'sum(o.amount)'", "order by created desc", "order by updated desc", "physical_identity=('addresses', 0)", "physical_identity=('addresses', 1)", "'aid': 88", "'aid': 91", "rank=1", "rank=2", "rank=3", "Filtered:", "physical_identity=('addresses', 3)"))
     assert all(x in s1.stdout for x in ("'address id': 88", "'address id': 91", "00000000-0000-0000-0000-000000000088", "00000000-0000-0000-0000-000000000091"))
@@ -188,6 +199,9 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     case.queries("select region, count(*) as revenue from orders group by region", "select region, count(status) as revenue from orders where id <= 10482 group by region")
     assert (cnt := case.cli(out="cnt.duckdb")).returncode == 1 and not cnt.stderr and cnt.stdout.startswith("Phase 1 summary: changes detected\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in cnt.stdout and (case.root / "cnt.duckdb").is_file()
     assert (sh := case.show(2**127 - 1, review="cnt.duckdb")).returncode == 0 and not sh.stderr and "count_star" in sh.stdout and "membership=" in sh.stdout and "dropped=True" in sh.stdout
+    cnt_cohorts = [case.show_cohort(i, review="cnt.duckdb") for i in range(1, len(dump_artifact(case.root / "cnt.duckdb")["cohort"]) + 1)]
+    assert all(r.returncode == 0 and not r.stderr for r in cnt_cohorts)
+    assert str(2**127 - 1) in [line for r in cnt_cohorts for line in r.stdout.splitlines()]
     invalid(case, 2**127 - 1, "UPDATE evidence SET payload_json=replace(payload_json, 'membership', 'missing')", review="cnt.duckdb")
     # Append statements after all recorded spans to keep the source slices intact.
     stored_sql = {"old": old + "; INSTALL httpfs; CREATE TABLE pwned(x INT)", "new": new + "; DROP TABLE meta"}
@@ -196,6 +210,15 @@ def test_artifact_roundtrip_show_read_only_and_no_overwrite(case):
     sentinel = case.out.read_bytes()
     show = case.show(10482)
     assert show.returncode == 0 and show.stdout == s1.stdout and not show.stderr and case.out.read_bytes() == sentinel
+    cohorts_after = [case.show_cohort(i, raw=True) for i in range(1, 5)]
+    assert [(r.returncode, r.stdout, r.stderr) for r in cohorts_after] == [(r.returncode, r.stdout, r.stderr) for r in cohorts_before]
+    assert case.out.read_bytes() == sentinel
+    with core.open_review(str(case.out)) as review:
+        settings = dict(review.db.execute("SELECT name, value FROM duckdb_settings()").fetchall())
+        assert all(settings.get(k) == "false" for k in SETTINGS)
+        assert review.db.execute("SELECT current_setting('enable_external_access')").fetchone() == (False,)
+        assert review.db.execute("SELECT readonly FROM duckdb_databases() WHERE database_name='review'").fetchone() == (True,)
+    assert case.out.read_bytes() == sentinel
     assert (dup := case.cli(out="review.duckdb")).returncode == 2 and not dup.stdout and dup.stderr == "OUTPUT_EXISTS\n" and case.out.read_bytes() == sentinel
     with reconstructed(case, old, new) as (summ, ev):
         rec, missing = core.reconcile(summ, ev, queries=bound(ev)), case.root / "missing.duckdb"
@@ -255,9 +278,14 @@ def test_show_roundtrips_v4_and_v5_reviews(case):
             "gross": 0, "net": 0, "changed_facts": 1, "groups": [["a", 0], [None, 0]],
         })])
 
+    v5_bytes, v4_bytes = case.out.read_bytes(), legacy.read_bytes()
     v5, v4 = case.show(20, raw=True), case.show(20, review=legacy, raw=True)
     assert v5.returncode == v4.returncode == 0 and v5.stderr == v4.stderr == b""
     assert v5.stdout == v4.stdout and v5.stdout.startswith(b"Fact 20:")
+    c5, c4 = case.show_cohort(1, raw=True), case.show_cohort(1, review=legacy, raw=True)
+    assert c5.returncode == c4.returncode == 0 and c5.stderr == c4.stderr == b""
+    assert c5.stdout == c4.stdout == b"20\n"
+    assert case.out.read_bytes() == v5_bytes and legacy.read_bytes() == v4_bytes
 
 
 def test_show_validates_v5_summary(case):
@@ -302,6 +330,7 @@ def test_show_rejects_differing_v5_outputs_without_changed_facts(case):
     assert summary == {"gross": 0, "net": 0, "changed_facts": 0, "groups": [["East", 0]],
                        "outputs_equal": True, "group_transitions": [["East", [True, 0], [True, 0]]]}
     assert (run := case.show(1)).returncode == 2 and not run.stdout and run.stderr == "FACT_NOT_FOUND\n"
+    assert (miss := case.show_cohort(1)).returncode == 2 and not miss.stdout and miss.stderr == "COHORT_NOT_FOUND\n"
     tampered = dict(summary, outputs_equal=False, group_transitions=[["East", [True, 0], [False, None]]])
     invalid(case, 1, "UPDATE meta SET value=? WHERE key='summary'", [[json.dumps(tampered)]])
 
@@ -329,13 +358,62 @@ def test_unsupported_link(case, monkeypatch):
     monkeypatch.setenv("PYTHONPATH", str(case.root))
     assert case.reject(2) == "OUTPUT_PUBLISH\n" and not list(case.root.glob(".tieout-*"))
 
-def test_show_fence_propagates_exit_6(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("selector", [("--fact", "20"), ("--cohort", "1")], ids=["fact", "cohort"])
+@pytest.mark.parametrize("setting", SETTINGS)
+def test_show_fence_propagates_exit_6(tmp_path, monkeypatch, capsys, selector, setting):
     setup = str(tmp_path / "setup.duckdb")
     with connect(setup) as db:
-        db.execute("CREATE MACRO duckdb_settings() AS TABLE SELECT 'autoinstall_known_extensions' AS name, 'true' AS value")
+        db.execute(f"CREATE MACRO duckdb_settings() AS TABLE SELECT '{setting}' AS name, 'true' AS value")
     monkeypatch.setattr(core, "connect", partial(connect, setup))
-    monkeypatch.setattr(sys, "argv", ["tieout", "show", setup, "--fact", "20"])
+    monkeypatch.setattr(sys, "argv", ["tieout", "show", setup, *selector])
     assert cli.main() == 6 and capsys.readouterr() == ("", "EXTENSIONS\n")
+
+
+def test_show_cohort_numeric_order_errors_and_settings(case, monkeypatch):
+    case.execute("create or replace table orders(id hugeint, region varchar, amount decimal(12,2));"
+                 "insert into orders values (10, 'East', 5.00), (-5, 'East', 5.00), (2, 'East', 5.00), ('170141183460469231731687303715884105727', 'East', 5.00), (99, 'West', 1.00)")
+    case.queries(SIMPLE, SIMPLE.replace("group by", "where region = 'West' group by"))
+    changed(case, case.out)
+    before = case.out.read_bytes()
+    listed = case.show_cohort(1, raw=True)
+    assert listed.returncode == 0 and listed.stderr == b""
+    assert listed.stdout == f"-5\n2\n10\n{2**127 - 1}\n".encode()
+    assert case.out.read_bytes() == before
+
+    observed: list[dict[str, str]] = []
+    real_connect = core.connect
+    def spy_connect(*args, **kwargs):
+        db = real_connect(*args, **kwargs)
+        observed.append(dict(db.execute("SELECT name, value FROM duckdb_settings()").fetchall()))
+        return db
+    monkeypatch.setattr(core, "connect", spy_connect)
+    assert core.show_cohort(str(case.out), "1") == f"-5\n2\n10\n{2**127 - 1}"
+    assert len(observed) == 1 and all(observed[0].get(k) == "false" for k in SETTINGS)
+    assert case.out.read_bytes() == before
+
+    assert (miss := case.show_cohort(2)).returncode == 2 and not miss.stdout and miss.stderr == "COHORT_NOT_FOUND\n"
+    for bad in ("0", "-1", "01", "abc", "1.5", "", str(2**31)):
+        assert (r := case.show_cohort(bad)).returncode == 2 and not r.stdout and r.stderr == "CONTRACT\n"
+    for path in ("missing.duckdb", "s3://bucket/a.duckdb", "*.duckdb"):
+        assert (r := case.show_cohort(1, review=path)).returncode == 2 and not r.stdout and r.stderr == "LOCAL_PATH\n"
+    for args in ([case.out], [case.out, "--fact", "10", "--cohort", "1"], [case.out, "--cohort", "1", "--fact", "10"]):
+        r = case.show_args(*args)
+        assert r.returncode == 2 and not r.stdout and r.stderr
+    for sql in (
+        "DELETE FROM cohort",
+        "DELETE FROM fact_delta WHERE fact_id = 10",
+        "UPDATE cohort SET fact_count = 3 WHERE cohort_id = 1",
+        "UPDATE cohort SET fact_count = 0 WHERE cohort_id = 1",
+        "UPDATE cohort SET gross = '0' WHERE cohort_id = 1",
+        "UPDATE cohort SET movement_shape = NULL WHERE cohort_id = 1",
+        "UPDATE cohort SET vector_json = '[]' WHERE cohort_id = 1",
+        "UPDATE meta SET value = '6' WHERE key = 'schema_version'",
+    ):
+        case.out.write_bytes(before)
+        with connect(str(case.out)) as db:
+            db.execute(sql)
+        r = case.show_cohort(1)
+        assert r.returncode == 2 and not r.stdout and r.stderr == "INVALID_ARTIFACT\n", (sql, r.stdout, r.stderr)
 
 
 def test_malformed_artifacts_rejected(case):
