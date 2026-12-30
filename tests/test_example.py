@@ -21,7 +21,8 @@ FINGERPRINTS = {
     "channels": (3, "399cc7d9fc4525c71c801127fddef1c17c75cac5866ab60b112f26fc538cd2e4"),
     "orders": (116, "0c6db47ab2c4e647cfb95d29b2f82f391b5fae8aceab85c16962c48abc36b7aa"),
 }
-VERSIONS, GROUPS = ("0.1.0", "1.4.3", "28.0.0"), ("East", "North", "South", "West")
+VERSIONS = ("0.1.0", "1.4.3", "28.0.0")
+GROUP_TOTALS = {"East": 1852000, "North": 5958000, "South": 10000, "West": 1852000}
 ADDR_JOIN, CHAN_JOIN = {"old": "join old:7:1-7:47", "new": "join new:8:1-8:47"}, "join new:9:1-9:47"
 REGION, MEASURE = {"old": "column old:5:8-5:16", "new": "column new:6:8-6:16"}, {"old": "expression old:5:28-5:41", "new": "expression new:6:28-6:41"}
 SCAN, QUALIFY = {"old": "scan old:6:6-6:14", "new": "scan new:7:6-7:14"}, {"old": "qualify old:3:5-3:97", "new": "qualify new:4:5-4:97"}
@@ -48,15 +49,18 @@ def amount(cents):
     return f"${cents // 100:,}.{cents % 100:02}"
 def report(changed):
     gross, count, verdict = (9632000, 112, "changes detected") if changed else (0, 0, "identical")
-    lines = [f"Phase 1 summary: {verdict}", "Check A: passed", *(f"Group '{g}' $0.00" for g in GROUPS),
+    lines = [f"Phase 1 summary: {verdict}", "Check A: passed", "Grouped output: identical",
+             *(f"Group '{g}' {amount(cents)} → {amount(cents)} (delta $0.00)" for g, cents in GROUP_TOTALS.items()),
              "Net $0.00", f"Gross {amount(gross)}", f"Changed facts {count}", "Structural-only facts 0",
              "Unexplained $0.00 (0 facts)", "Check B: passed", "Check C: passed"]
     if changed:
         lines += [f"Cohort {cid}: gross {amount(cents)} facts={n} shape={shape} {movement} | "
                   + "; ".join(f"{k}({', '.join(fs)})" for k, *fs in cats) for cid, cents, n, shape, movement, _, cats in COHORTS]
         lines += [f"Offset: Cohort {i} and Cohort {j} have opposite group vectors" for i, j in ((1, 2), (3, 4))]
-    fingerprints = {k: v for k, v in FINGERPRINTS.items() if changed or k != "channels"}
-    return ("\n".join([*lines, f"Metadata {VERSIONS} {fingerprints}"]) + "\n").encode()
+    lines.append("Metadata Tieout 0.1.0 DuckDB 1.4.3 sqlglot 28.0.0")
+    lines.extend(f"Relation {name} rows={rows} fingerprint={digest}"
+                 for name, (rows, digest) in sorted(FINGERPRINTS.items()) if changed or name != "channels")
+    return ("\n".join(lines) + "\n").encode()
 def sources(sql, side):
     new, (window, col) = side == "new", (4, "updated_at") if side == "new" else (3, "created_at")
     select, order = window + 2, f"ORDER BY {col} DESC NULLS LAST"
@@ -130,8 +134,12 @@ def expected_review(sql):
         "checks": {"check_a": "passed", "check_b": "passed", "check_c": "passed", "reconciled": True},
         "contract": {"by": "region", "fact": "orders.order_id", "family": "sum", "measure": "revenue", "scale": 2, "unit": "$"},
         "fingerprints": FINGERPRINTS, "format": "tieout.review", "offsets": [[1, 2], [3, 4]],
-        "outputs": {"old": [11, 14], "new": [19, 22]}, "schema_version": 4, "sql": sql, "ties": [], "versions": VERSIONS,
-        "summary": {"changed_facts": 112, "gross": 9632000, "net": 0, "groups": [(g, 0) for g in GROUPS]},
+        "outputs": {"old": [11, 14], "new": [19, 22]}, "schema_version": 5, "sql": sql, "ties": [], "versions": VERSIONS,
+        "summary": {
+            "changed_facts": 112, "gross": 9632000, "net": 0, "groups": [(g, 0) for g in GROUP_TOTALS],
+            "outputs_equal": True,
+            "group_transitions": [(g, (True, cents), (True, cents)) for g, cents in GROUP_TOTALS.items()],
+        },
     }
     parts, facts, evidence, absent = list(map(canonical, partitions())), [], [], (False, 0, 0, None)
     digests = [sha256(part.encode()).hexdigest() for part in parts]
@@ -304,6 +312,8 @@ def test_refactor_demo_parquet_parity_and_check_c_exit_4(tmp_path, layout, monke
     for expected_line in (
         "Phase 1 summary: changes detected",
         "Check A: passed",
+        "Grouped output: identical",
+        "Group 'East' $18,520.00 → $18,520.00 (delta $0.00)",
         "Net $0.00",
         "Gross $96,320.00",
         "Changed facts 112",
@@ -337,7 +347,8 @@ def test_refactor_demo_parquet_parity_and_check_c_exit_4(tmp_path, layout, monke
         cwd=demo, capture_output=True, text=True, timeout=60, check=False,
     )
     assert same.returncode == 0 and not same.stderr
-    assert "Phase 1 summary: identical\nCheck A: passed\n" in same.stdout and "Changed facts 0\n" in same.stdout
+    assert "Phase 1 summary: identical\nCheck A: passed\nGrouped output: identical\n" in same.stdout
+    assert "Changed facts 0\n" in same.stdout
 
     expected_phase1 = run.stdout.split("Unexplained ")[0]
     review.unlink()

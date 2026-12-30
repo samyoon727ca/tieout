@@ -14,11 +14,17 @@ from tieout.core.snapshot import VERSIONS, Fence, connect, local, snapshot
 def test_v16_validation_only(case):
     files = [case.db, case.old, case.new]
     original = [p.read_bytes() for p in files]
+    with snapshot(case.args()) as snap:
+        rows, digest = snap.tables["orders"].fingerprint(snap.db)
     run = case.cli("--unit", "$", out="review.duckdb")
     assert run.returncode == 0, run.stderr
     assert not run.stderr and run.stdout.startswith("Phase 1 summary: ")
     assert VERSIONS == (tieout.__version__, duckdb.__version__, sqlglot.__version__)
-    assert str(VERSIONS) in run.stdout and "'orders': (2," in run.stdout
+    assert rows == 2
+    assert run.stdout.endswith(
+        f"Metadata Tieout {tieout.__version__} DuckDB {duckdb.__version__} sqlglot {sqlglot.__version__}\n"
+        f"Relation orders rows=2 fingerprint={digest}\n"
+    )
     assert [p.read_bytes() for p in files] == original and case.out.exists()
 
 def test_v16_reorder(case):
@@ -103,7 +109,8 @@ def test_v19_parquet(case):
     sql = SIMPLE.replace("orders", "sales")
     case.queries(sql, sql.replace("group by", "where id <> 10 group by"))
     run = case.cli("--parquet", registration, fact="sales.id", out="review.duckdb")
-    assert run.returncode == 1 and run.stderr == "" and "'sales': (2," in run.stdout and "Changed facts 1\n" in run.stdout
+    assert run.returncode == 1 and run.stderr == "" and "Changed facts 1\n" in run.stdout
+    assert "Relation sales rows=2 fingerprint=a7c33688d983c507644dacb3758aba37dbe424107f8fada1dcc576143a895fd2\n" in run.stdout
     assert path.read_bytes() == original and case.out.exists()
     shown = case.show(10)
     assert shown.returncode == 0 and not shown.stderr and shown.stdout.startswith("Fact 10:")
@@ -147,7 +154,10 @@ def test_cli_parquet_dedupe_and_filtered_candidates_end_to_end(case, layout):
     assert run.returncode == 1 and not run.stderr, (run.stdout, run.stderr)
     assert "Phase 1 summary: changes detected\nCheck A: passed\n" in run.stdout
     assert "Changed facts 1\n" in run.stdout and "Check B: passed\nCheck C: passed\n" in run.stdout
-    assert f"'{fact_rel}': (2," in run.stdout and "'pq_addresses': (4," in run.stdout
+    relations = [line for line in run.stdout.splitlines() if line.startswith("Relation ")]
+    assert [line.split(" fingerprint=")[0] for line in relations] == sorted([
+        f"Relation {fact_rel} rows=2", "Relation pq_addresses rows=4",
+    ])
     assert [p.read_bytes() for p in watched] == before and case.out.exists()
 
     review_bytes = case.out.read_bytes()

@@ -15,7 +15,15 @@ import duckdb
 
 from . import replay
 from .frontend import Query, Source, source_location
-from .phase1 import ABSENT, Phase1Summary, State, format_amount, to_units
+from .phase1 import (
+    ABSENT,
+    Phase1Summary,
+    State,
+    fmt_group,
+    format_amount,
+    group_key,
+    to_units,
+)
 from .preflight import Identity, Tie
 from .replay import Base, Dimension, Evidence, Test, Trace, check_c
 from .replay import ReplayError as ReconcileError
@@ -24,7 +32,8 @@ from .snapshot import NAME, VERSIONS, Snapshot, connect, local
 Category = tuple[str, ...]
 Events = list[tuple[str, str, dict[str, Any]]]
 PRIMARY = frozenset({"CASUALTY", "WITNESS_DIFF", "MULT_CHANGE", "ORIGIN_CHANGE", "EXPR_CHANGE"})
-HEADER = {"format": "tieout.review", "schema_version": 4, "checks": {"check_a": "passed", "check_b": "passed", "check_c": "passed", "reconciled": True}}
+SCHEMA_VERSION = 5
+HEADER = {"format": "tieout.review", "checks": {"check_a": "passed", "check_b": "passed", "check_c": "passed", "reconciled": True}}
 SCHEMA = "CREATE TABLE meta (key VARCHAR, value VARCHAR, PRIMARY KEY (key)); CREATE TABLE partitions (partition_id INTEGER, events_json VARCHAR, PRIMARY KEY (partition_id)); CREATE TABLE sources (side VARCHAR, source_id INTEGER, kind VARCHAR, start_offset INTEGER, end_offset INTEGER, line INTEGER, col INTEGER, end_line INTEGER, end_col INTEGER, text VARCHAR, PRIMARY KEY (side, source_id)); CREATE TABLE cohort (cohort_id INTEGER, gross VARCHAR, fact_count INTEGER, movement_shape VARCHAR, signature VARCHAR, vector_json VARCHAR, PRIMARY KEY (cohort_id)); CREATE TABLE fact_delta (fact_id HUGEINT, cohort_id INTEGER, gross VARCHAR, structural_only BOOLEAN, states_json VARCHAR, group_deltas_json VARCHAR, PRIMARY KEY (fact_id)); CREATE TABLE evidence (fact_id HUGEINT, payload_json VARCHAR, PRIMARY KEY (fact_id))"
 class FactEvidence(NamedTuple):
     gross: int
@@ -47,10 +56,6 @@ def require(ok: bool, reason: str = "INCOMPLETE_EVIDENCE") -> None:
         raise ReconcileError(reason)
 def span_ref(s: Source) -> str:
     return f"{s.kind} {s.side}:{s.line}:{s.column}-{s.end_line}:{s.end_column}"
-def group_key(g: str | None) -> tuple[bool, str]:
-    return g is None, "" if g is None else g
-def fmt_group(g: str | None) -> str:
-    return "NULL" if g is None else repr(g)
 def _j(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 def value(v: Any) -> Any:
@@ -63,6 +68,28 @@ def valid_id(ident: Any) -> bool:
     return type(ident) in (list, tuple) and len(ident) in (2, 3) and all(type(x) is str and x for x in ident[:-1]) and type(ident[-1]) is int and ident[-1] >= 0
 def valid_pairs(x: Any) -> bool:
     return type(x) is list and all(type(p) is list and len(p) == 2 and (p[0] is None or type(p[0]) is str) and type(p[1]) is int for p in x) and [g for g, _ in x] == sorted({g for g, _ in x}, key=group_key)
+def validate_summary(summary: Any, version: int, family: str) -> None:
+    require(type(summary) is dict and all(type(summary[k]) is int for k in ("gross", "net", "changed_facts"))
+            and summary["gross"] >= abs(summary["net"]) and summary["changed_facts"] >= 0
+            and valid_pairs(summary["groups"]))
+    if version == 4:
+        return
+    transitions = summary["group_transitions"]
+    require(type(transitions) is list and type(summary["outputs_equal"]) is bool)
+    outputs_equal = True
+    for transition, (group, delta) in zip(transitions, summary["groups"], strict=True):
+        require(type(transition) is list and len(transition) == 3)
+        key, old, new = transition
+        for side in (old, new):
+            require(type(side) is list and len(side) == 2 and type(side[0]) is bool)
+            present, units = side
+            require(units is None or (present and type(units) is int))
+            if family == "count" and present:
+                require(type(units) is int and units >= 0)
+        require(key == group and (old[0] or new[0]) and (new[1] or 0) - (old[1] or 0) == delta)
+        outputs_equal &= old == new
+    # Mirrors phase1's OUTPUT_DIVERGENCE: differing outputs require a changed fact.
+    require(summary["outputs_equal"] == outputs_equal and (outputs_equal or summary["changed_facts"] > 0))
 def movement_gross(delta: dict[str | None, int]) -> int:
     return max(sum(d for d in delta.values() if d > 0), -sum(d for d in delta.values() if d < 0))
 def movement_shape(delta: dict[str | None, int]) -> str:
@@ -312,7 +339,12 @@ def write_artifact(dest: Path, old: Query, new: Query, summary: Phase1Summary, r
     assigned = {f: i for i, c in enumerate(rec.cohorts, 1) for f in c.members}
     require(rec.facts.keys() == assigned.keys() == summary.changed_facts, "UNRECONCILED")
     require(rec == reconcile_evidence(summary, rec.facts, "", rec.partitions, (old, new)) and old.fact == new.fact == args.fact.lower().split(".")[0])
-    meta = dict(HEADER, outputs={q.side: [q.sources.index(q.group_span), q.sources.index(q.measure_span)] for q in (old, new)}, contract={"by": args.by, "fact": args.fact, "measure": args.measure, "family": old.family, "scale": summary.scale, "unit": getattr(args, "unit", None) or ""}, fingerprints=fingerprints, versions=VERSIONS, offsets=rec.offsets, sql={"old": old.sql, "new": new.sql}, ties=[t._asdict() for t in ties], summary={"gross": summary.gross, "net": summary.net, "changed_facts": len(rec.facts), "groups": list(summary.group_deltas.items())})
+    summary_data = {
+        "gross": summary.gross, "net": summary.net, "changed_facts": len(rec.facts),
+        "groups": list(summary.group_deltas.items()), "outputs_equal": summary.outputs_equal,
+        "group_transitions": summary.group_transitions,
+    }
+    meta = dict(HEADER, schema_version=SCHEMA_VERSION, outputs={q.side: [q.sources.index(q.group_span), q.sources.index(q.measure_span)] for q in (old, new)}, contract={"by": args.by, "fact": args.fact, "measure": args.measure, "family": old.family, "scale": summary.scale, "unit": getattr(args, "unit", None) or ""}, fingerprints=fingerprints, versions=VERSIONS, offsets=rec.offsets, sql={"old": old.sql, "new": new.sql}, ties=[t._asdict() for t in ties], summary=summary_data)
     rows: dict[str, list[tuple[Any, ...]]] = {
         "meta": [(k, _j(v)) for k, v in sorted(meta.items())], "sources": [(q.side, i, *s[1:], q.sql[s.start:s.end]) for q in (old, new) for i, s in enumerate(q.sources)], "cohort": [(i, str(c.gross), len(c.members), rec.facts[c.members[0]].movement_shape, c.signature, _j(list(c.vector.items()))) for i, c in enumerate(rec.cohorts, 1)],
         "fact_delta": [(str(f), assigned[f], str(e.gross), not e.gross, _j(e.payload["states"]), _j(list(e.group_deltas.items()))) for f, e in rec.facts.items()], "partitions": [(i, _j(events)) for i, events in enumerate(rec.partitions)], "evidence": [(str(f), _j({s: e.payload[s] for s in ("old", "new")})) for f, e in rec.facts.items()],
@@ -343,11 +375,13 @@ def show_fact(review_path: str, raw_fact: str) -> str:
             definitions = dict(db.execute("SELECT database_name, list(sql ORDER BY table_name) FROM duckdb_tables() GROUP BY 1").fetchall())
             require(definitions["memory"] == definitions["review"] and not any(db.execute(f"SELECT 1 FROM {c} WHERE database_name='review'").fetchall() for c in ("duckdb_views()", "duckdb_functions()")))
             meta = {k: json.loads(v) for k, v in db.execute("SELECT * FROM review.main.meta").fetchall()}
+            version = meta["schema_version"]
+            require(type(version) is int and version in (4, SCHEMA_VERSION))
             contract, summary, versions, original_sql = meta["contract"], meta["summary"], meta["versions"], meta["sql"]
             scale, unit = contract["scale"], contract["unit"]
             require(all(_j(meta[k]) == _j(v) for k, v in HEADER.items()) and type(scale) is int and 0 <= scale <= 38 and isinstance(unit, str) and (contract["family"] == "sum" or contract["family"] == "count" and scale == 0) and all(re.fullmatch(NAME, contract[k]) for k in ("by", "measure")) and bool(re.fullmatch(rf"{NAME}\.{NAME}", contract["fact"])))
             require(type(versions) is list and len(versions) == 3 and all(re.fullmatch(r"[0-9]+\.[0-9][A-Za-z0-9._+-]*", v) for v in versions))
-            require(all(type(summary[k]) is int for k in ("gross", "net", "changed_facts")) and summary["gross"] >= abs(summary["net"]) and summary["changed_facts"] >= 0 and valid_pairs(summary["groups"]))
+            validate_summary(summary, version, contract["family"])
             require(bool(meta["fingerprints"]) and all(type(n) is int and n >= 0 and re.fullmatch("[0-9a-f]{64}", h) for n, h in meta["fingerprints"].values()) and all(type(original_sql[s]) is str and original_sql[s].strip() for s in ("old", "new")) and type(meta["offsets"]) is list and type(meta["ties"]) is list)
             sources, by_side = dict[str, str](), {"old": list[Source](), "new": list[Source]()}
             for side, sid, *s, text in db.execute("SELECT * FROM review.main.sources ORDER BY side, source_id").fetchall():

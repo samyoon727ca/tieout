@@ -234,7 +234,12 @@ def test_count_membership_and_temporal_precision(case):
 
 def test_v13_tiny_budget(case):
     s, e = reconstruct(case, SIMPLE, JOIN.format(""))
-    assert e.retained == 12 and cli(case, s, 1, True) == cli(case, s, 12)
+    incomplete = cli(case, s, 1, True)
+    assert (
+        b"Grouped output: differs\n"
+        + "Group 'a' 12.30 → 24.60 (delta +12.30)\nGroup NULL NULL → NULL (delta 0.00)\n".encode()
+    ) in incomplete
+    assert e.retained == 12 and incomplete == cli(case, s, 12)
     same, empty = reconstruct(case, SIMPLE, SIMPLE)
     assert empty.retained == 0 and cli(case, same, 0)
 

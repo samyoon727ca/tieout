@@ -30,6 +30,17 @@ class SideResult(NamedTuple):
     contributions: dict[tuple[int, str | None], State]
 
 
+class GroupOutput(NamedTuple):
+    present: bool
+    units: int | None
+
+
+class GroupTransition(NamedTuple):
+    group: str | None
+    old: GroupOutput
+    new: GroupOutput
+
+
 class Phase1Summary(NamedTuple):
     scale: int
     outputs_equal: bool
@@ -44,6 +55,22 @@ class Phase1Summary(NamedTuple):
     group_deltas: dict[str | None, int]
     net: int
     gross: int
+
+    @property
+    def group_transitions(self) -> list[GroupTransition]:
+        old, new = self.old_outputs, self.new_outputs
+        return [
+            GroupTransition(g, GroupOutput(g in old, old.get(g)), GroupOutput(g in new, new.get(g)))
+            for g in sorted(old.keys() | new.keys(), key=group_key)
+        ]
+
+
+def group_key(group: str | None) -> tuple[bool, str]:
+    return group is None, "" if group is None else group
+
+
+def fmt_group(group: str | None) -> str:
+    return "NULL" if group is None else repr(group)
 
 
 def exact_type(dtype: str) -> tuple[int | None, int]:
@@ -272,7 +299,7 @@ def summarize_phase1(old: SideResult, new: SideResult, scale: int) -> Phase1Summ
             neg[fact_id] += -delta
         deltas[group] += delta
         net += delta
-    all_groups = sorted(old.outputs.keys() | new.outputs.keys() | deltas.keys(), key=lambda g: (g is None, "" if g is None else g))
+    all_groups = sorted(old.outputs.keys() | new.outputs.keys() | deltas.keys(), key=group_key)
     group_deltas = {g: deltas.get(g, 0) for g in all_groups}
     outputs_equal = old.outputs == new.outputs
     if (not outputs_equal and not changed) or any(group_deltas[g] != (new.outputs.get(g) or 0) - (old.outputs.get(g) or 0) for g in all_groups):
@@ -308,13 +335,23 @@ def run_phase1(old: Query, old_lookups: list[Lookup], new: Query, new_lookups: l
     )
 
 
+def format_group_output(output: GroupOutput, scale: int, unit: str) -> str:
+    if not output.present:
+        return "absent"
+    return "NULL" if output.units is None else format_amount(output.units, scale, unit)
+
+
 def format_summary(summary: Phase1Summary, unit: str = "") -> str:
     status = "identical" if summary.identical else "changes detected"
+    grouped = "identical" if summary.outputs_equal else "differs"
     lines = [
         f"Phase 1 summary: {status}",
         "Check A: passed",
-        *(f"Group {'NULL' if g is None else repr(g)} {format_amount(d, summary.scale, unit, signed=True)}"
-          for g, d in summary.group_deltas.items()),
+        f"Grouped output: {grouped}",
+        *(f"Group {fmt_group(g)} {format_group_output(old, summary.scale, unit)} → "
+          f"{format_group_output(new, summary.scale, unit)} "
+          f"(delta {format_amount(summary.group_deltas[g], summary.scale, unit, signed=True)})"
+          for g, old, new in summary.group_transitions),
         f"Net {format_amount(summary.net, summary.scale, unit)}",
         f"Gross {format_amount(summary.gross, summary.scale, unit)}",
         f"Changed facts {len(summary.changed_facts)}",

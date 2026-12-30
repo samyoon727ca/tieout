@@ -1,8 +1,10 @@
 """Real-path Phase 1, check A, exactness, and movement ledger tests (V01, V02, V08, V10)."""
+import json
 from decimal import Decimal
 
 import pytest
 from conftest import SIMPLE
+from test_reconcile import compare_threads
 
 from tieout.core import phase1 as p1
 from tieout.core.frontend import Query
@@ -35,7 +37,8 @@ def test_v01_self_diff_and_alias_rewrites(case):
                                (SIMPLE.replace("region,", "region as area,"), by_alias, ("--by", "area"))):
         case.queries(left, right)
         out = run_cli(case, "--unit", "$", *extra, status=0)
-        assert ": identical\n" in out and "Net $0.00\nGross $0.00\nChanged facts 0\nStructural-only facts 0\n" in out
+        assert out.startswith("Phase 1 summary: identical\nCheck A: passed\nGrouped output: identical\n")
+        assert "Net $0.00\nGross $0.00\nChanged facts 0\nStructural-only facts 0\n" in out
         for threads in ("1", "4"):
             assert run_cli(case, "--unit", "$", "--threads", threads, *extra, status=0) == out
 
@@ -62,14 +65,17 @@ def test_v02_cancelling_equal_transfers_and_signed_gross(case):
     assert ": changes detected\n" in out and "Net $0.00\nGross $300.00\nChanged facts 5\nStructural-only facts 0\n" in out
     assert out.count("\nCohort ") == 1 and "Offset:" not in out
     assert "Cohort 1: gross $300.00 facts=5 shape=transfer_1_to_1 vector 'East' $0.00, 'West' $0.00" in out
-    assert "Group 'East' $0.00\nGroup 'West' $0.00\n" in out
+    assert ("Grouped output: identical\n"
+            "Group 'East' $1,150.00 → $1,150.00 (delta $0.00)\n"
+            "Group 'West' $2,150.00 → $2,150.00 (delta $0.00)\n") in out
     for threads in ("1", "4"):
         assert run_cli(case, "--unit", "$", "--threads", threads) == out
 
     case.queries(tpl.format(col="created", where=""), tpl.format(col="updated", where=""))
     signed = run_cli(case, "--unit", "$")
     assert "Net $0.00\nGross $325.25\nChanged facts 6\nStructural-only facts 0\n" in signed
-    assert "Group 'North' +$25.25\nGroup 'South' -$25.25\n" in signed
+    assert ("Group 'North' -$25.25 → absent (delta +$25.25)\n"
+            "Group 'South' absent → -$25.25 (delta -$25.25)\n") in signed
     assert "->" not in signed and "vector 'East' $0.00, 'North' +$25.25, 'South' -$25.25, 'West' $0.00" in signed
 
 
@@ -96,6 +102,64 @@ def test_v08_null_zero_absence_fanout_and_count(case):
         assert ": changes detected\n" in out and expected in out, out
 
 
+def test_group_output_verdict_distinguishes_zero_gross_reports(case):
+    case.execute("create or replace table orders(id int, region varchar, amount int);"
+                 "insert into orders values (1, 'East', 0), (2, 'East', 10)")
+    query = "select region, sum(amount) as revenue from orders where {} group by region"
+    reports = []
+    for old, new, equal, transition, states in (
+        ("id <= 2", "id = 2", True, "10 → 10", [[True, 10], [True, 10]]),
+        ("id <= 1", "id = 3", False, "0 → absent", [[True, 0], [False, None]]),
+    ):
+        case.queries(query.format(old), query.format(new))
+        status, report, stderr, tables, _ = compare_threads(case)
+        assert status == 1 and stderr == b""
+        verdict = "identical" if equal else "differs"
+        assert report.startswith((
+            "Phase 1 summary: changes detected\nCheck A: passed\n"
+            f"Grouped output: {verdict}\nGroup 'East' {transition} (delta 0)\n"
+            "Net 0\nGross 0\nChanged facts 1\nStructural-only facts 1\n"
+        ).encode())
+        meta = dict(tables["meta"])
+        assert json.loads(meta["schema_version"]) == 5
+        assert json.loads(meta["summary"]) == {
+            "gross": 0, "net": 0, "changed_facts": 1, "groups": [["East", 0]],
+            "outputs_equal": equal, "group_transitions": [["East", *states]],
+        }
+        reports.append(report)
+    assert reports[0] != reports[1]
+
+
+def test_group_output_transitions_preserve_null_and_presence(case):
+    case.execute("""create or replace table orders(id int, region varchar, amount decimal(12,2), alt decimal(12,2));
+                    insert into orders values (1, 'Changed', NULL, 0), (2, 'NULL', NULL, NULL),
+                        (3, NULL, NULL, NULL), (4, 'Added', 0, 0)""")
+    query = "select region, sum({}) as revenue from orders where {} group by region"
+    case.queries(query.format("amount", "id <= 3"), query.format("alt", "id <> 3"))
+    status, report, stderr, tables, _ = compare_threads(case, "--unit", "$")
+    assert status == 1 and stderr == b""
+    assert (
+        "Grouped output: differs\n"
+        "Group 'Added' absent → $0.00 (delta $0.00)\n"
+        "Group 'Changed' NULL → $0.00 (delta $0.00)\n"
+        "Group 'NULL' NULL → NULL (delta $0.00)\n"
+        "Group NULL NULL → absent (delta $0.00)\n"
+        "Net $0.00\nGross $0.00\nChanged facts 3\nStructural-only facts 3\n"
+    ).encode() in report
+    meta = dict(tables["meta"])
+    assert json.loads(meta["schema_version"]) == 5
+    assert json.loads(meta["summary"]) == {
+        "gross": 0, "net": 0, "changed_facts": 3, "outputs_equal": False,
+        "groups": [["Added", 0], ["Changed", 0], ["NULL", 0], [None, 0]],
+        "group_transitions": [
+            ["Added", [False, None], [True, 0]],
+            ["Changed", [True, None], [True, 0]],
+            ["NULL", [True, None], [True, None]],
+            [None, [True, None], [False, None]],
+        ],
+    }
+
+
 def test_v10_n1_price_lookup_signed_scales_and_exactness(case):
     case.execute("""
         create or replace table orders(id int, sku int, region varchar, qty bigint, flat decimal(12,2), units int);
@@ -110,7 +174,10 @@ def test_v10_n1_price_lookup_signed_scales_and_exactness(case):
     case.queries(old, new)
     out = run_cli(case, "--unit", "$")
     assert ": changes detected\n" in out and "Net -$19.8750\nGross $20.6250\nChanged facts 4\nStructural-only facts 1\n" in out
-    assert "Group '' $0.0000\nGroup 'East' +$0.1250\nGroup 'NULL' $0.0000\nGroup NULL -$20.0000\n" in out
+    assert ("Group '' NULL → NULL (delta $0.0000)\n"
+            "Group 'East' $4.0000 → $4.1250 (delta +$0.1250)\n"
+            "Group 'NULL' NULL → NULL (delta $0.0000)\n"
+            "Group NULL $10.0000 → -$10.0000 (delta -$20.0000)\n") in out
     case.queries("select region, sum(units) as revenue from orders group by region", new)
     assert "Net -$19.8750\nGross $20.6250\n" in run_cli(case, "--unit", "$")
 
