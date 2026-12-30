@@ -68,7 +68,7 @@ def valid_id(ident: Any) -> bool:
     return type(ident) in (list, tuple) and len(ident) in (2, 3) and all(type(x) is str and x for x in ident[:-1]) and type(ident[-1]) is int and ident[-1] >= 0
 def valid_pairs(x: Any) -> bool:
     return type(x) is list and all(type(p) is list and len(p) == 2 and (p[0] is None or type(p[0]) is str) and type(p[1]) is int for p in x) and [g for g, _ in x] == sorted({g for g, _ in x}, key=group_key)
-def validate_summary(summary: Any, version: int) -> None:
+def validate_summary(summary: Any, version: int, family: str) -> None:
     require(type(summary) is dict and all(type(summary[k]) is int for k in ("gross", "net", "changed_facts"))
             and summary["gross"] >= abs(summary["net"]) and summary["changed_facts"] >= 0
             and valid_pairs(summary["groups"]))
@@ -81,8 +81,11 @@ def validate_summary(summary: Any, version: int) -> None:
         require(type(transition) is list and len(transition) == 3)
         key, old, new = transition
         for side in (old, new):
-            require(type(side) is list and len(side) == 2 and type(side[0]) is bool
-                    and (side[1] is None or (side[0] and type(side[1]) is int)))
+            require(type(side) is list and len(side) == 2 and type(side[0]) is bool)
+            present, units = side
+            require(units is None or (present and type(units) is int))
+            if family == "count" and present:
+                require(type(units) is int and units >= 0)
         require(key == group and (old[0] or new[0]) and (new[1] or 0) - (old[1] or 0) == delta)
         outputs_equal &= old == new
     require(summary["outputs_equal"] == outputs_equal)
@@ -377,7 +380,7 @@ def show_fact(review_path: str, raw_fact: str) -> str:
             scale, unit = contract["scale"], contract["unit"]
             require(all(_j(meta[k]) == _j(v) for k, v in HEADER.items()) and type(scale) is int and 0 <= scale <= 38 and isinstance(unit, str) and (contract["family"] == "sum" or contract["family"] == "count" and scale == 0) and all(re.fullmatch(NAME, contract[k]) for k in ("by", "measure")) and bool(re.fullmatch(rf"{NAME}\.{NAME}", contract["fact"])))
             require(type(versions) is list and len(versions) == 3 and all(re.fullmatch(r"[0-9]+\.[0-9][A-Za-z0-9._+-]*", v) for v in versions))
-            validate_summary(summary, version)
+            validate_summary(summary, version, contract["family"])
             require(bool(meta["fingerprints"]) and all(type(n) is int and n >= 0 and re.fullmatch("[0-9a-f]{64}", h) for n, h in meta["fingerprints"].values()) and all(type(original_sql[s]) is str and original_sql[s].strip() for s in ("old", "new")) and type(meta["offsets"]) is list and type(meta["ties"]) is list)
             sources, by_side = dict[str, str](), {"old": list[Source](), "new": list[Source]()}
             for side, sid, *s, text in db.execute("SELECT * FROM review.main.sources ORDER BY side, source_id").fetchall():

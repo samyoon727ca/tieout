@@ -290,6 +290,22 @@ def test_show_validates_v5_summary(case):
         invalid(case, 20, "UPDATE meta SET value=? WHERE key='schema_version'", [[version]])
 
 
+@pytest.mark.parametrize("units", [None, -1], ids=["null", "negative"])
+def test_show_rejects_invalid_v5_count_outputs(case, units):
+    old = SIMPLE.replace("sum(amount)", "count(amount)")
+    case.queries(old, old.replace("group by", "where id = 20 group by"))
+    changed(case, case.out)
+    shown = case.show(10)
+    assert shown.returncode == 0 and not shown.stderr
+
+    summary = json.loads(dict(dump_artifact(case.out)["meta"])["summary"])
+    unchanged = summary["group_transitions"][-1]
+    assert unchanged == [None, [True, 0], [True, 0]]
+    # Keep the transition unchanged and its delta zero while corrupting both outputs.
+    unchanged[1:] = [[True, units], [True, units]]
+    invalid(case, 10, "UPDATE meta SET value=? WHERE key='summary'", [[json.dumps(summary)]])
+
+
 def test_unsupported_link(case, monkeypatch):
     case.queries(SIMPLE, SIMPLE.replace("group by", "where id = 10 group by"))
     assert (run := case.cli(out="good.duckdb")).returncode == 1 and not run.stderr and run.stdout.startswith("Phase 1 summary: changes detected\nCheck A: passed\n") and "Check B: passed\nCheck C: passed\n" in run.stdout and (case.root / "good.duckdb").is_file() and (sh := case.show(20, review="good.duckdb")).returncode == 0 and not sh.stderr and sh.stdout.startswith("Fact 20:")
