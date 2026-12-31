@@ -5,7 +5,7 @@ import sys
 import duckdb
 
 from .core import reconcile as rec
-from .core.frontend import INTEGER, Query
+from .core.frontend import INTEGER, parse_queries
 from .core.phase1 import Phase1Error, Phase1Summary, format_summary, run_phase1
 from .core.preflight import audit, prepare
 from .core.replay import ReplayError, bind_query, run_phase2
@@ -45,7 +45,8 @@ def main() -> int:
         with snapshot(args) as snap:
             if args.threads is not None:
                 snap.db.execute("SET threads = ?", [args.threads])
-            old, new = (Query(p.read_bytes().decode(), side, snap, args) for p, side in zip(snap.paths, ("old", "new"), strict=True))
+            old_sql, new_sql = (p.read_bytes().decode() for p in snap.paths)
+            old, new = parse_queries(old_sql, new_sql, snap, args)
             name, key = fold_ascii(args.fact).split(".")
             fact = snap.tables[name]
             if fact.columns.get(key) not in INTEGER or old.family != new.family:

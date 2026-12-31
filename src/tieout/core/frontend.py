@@ -42,6 +42,14 @@ class QueryBinding(NamedTuple):
     snap: Snapshot
     meta: tuple[str, str, str, str, str, str]
     state: tuple[Any, ...]
+
+
+class LexedSQL(NamedTuple):
+    tokens: list[sqlglot.Token]
+    text: str
+    starts: dict[int, int]
+    ends: dict[int, int]
+    last_start: int
 _ORIGINALS: WeakKeyDictionary["Query", QueryBinding] = WeakKeyDictionary()
 
 def valid_source(source: object) -> bool:
@@ -63,12 +71,89 @@ def snapshot_query(q: "Query") -> QueryBinding:
 def source_location(sql: str, i: int) -> tuple[int, int]:
     return sql.count("\n", 0, i) + 1, i - sql.rfind("\n", 0, i)
 
+
+def _identifier_error(sql: str, side: str, offset: int) -> Fence:
+    # IDENTIFIER covers invalid identifiers, unsafe separators, and non-ASCII SQL outside string literals.
+    line, col = source_location(sql, offset)
+    return Fence(f"{side}:{line}:{col} IDENTIFIER")
+
+
+def _validate_gap(sql: str, side: str, start: int, end: int) -> None:
+    # SQLGlot skips characters that DuckDB can read as part of an identifier
+    # and can desync on nested block comments.
+    while start < end:
+        part = _GAP_PART.match(sql, start, end)
+        if part is None:
+            if sql[start].isspace() or not sql[start].isascii():
+                raise _identifier_error(sql, side, start)
+            line, col = source_location(sql, start)
+            raise Fence(f"{side}:{line}:{col} PARSE")
+        start = part.end()
+        if part[0] == "/*":
+            depth = 1
+            for delimiter in _BLOCK_COMMENT_DELIMITER.finditer(sql, start, end):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if depth == 0:
+                    start = delimiter.end()
+                    break
+            else:
+                line, col = source_location(sql, part.start())
+                raise Fence(f"{side}:{line}:{col} PARSE")
+
+
+def tokenize_sql(sql: str, side: str) -> LexedSQL:
+    dialect = sqlglot.Dialect.get_or_raise("duckdb")
+    tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
+    text, starts, ends = "", {0: 0}, {0: 0}
+    try:
+        tokens = tokenizer.tokenize(sql)
+        end = 0
+        for token in tokens:
+            _validate_gap(sql, side, end, token.start)
+            token_end = token.end + 1
+            raw = sql[token.start:token_end]
+            if token.token_type == sqlglot.TokenType.STRING and len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+                norm = " ".join(raw.split())
+            else:
+                if token.token_type == sqlglot.TokenType.IDENTIFIER:
+                    ok = raw.isascii() and _QUOTED_NAME.fullmatch(raw) is not None
+                elif token.token_type == sqlglot.TokenType.VAR:
+                    ok = raw.isascii() and _PLAIN_NAME.fullmatch(raw) is not None
+                else:
+                    ok = raw.isascii() and _SAFE_TOKEN.fullmatch(raw) is not None
+                if not ok:
+                    raise _identifier_error(sql, side, token.start)
+                norm = " ".join(fold_ascii(raw).split())
+            starts[len(text)] = token.start
+            text += norm + " "
+            ends[len(text)] = token_end
+            end = max(end, token_end)
+        _validate_gap(sql, side, end, len(sql))
+        starts[len(text)] = len(sql)
+    except sqlglot.errors.SqlglotError as error:
+        details = error.errors if isinstance(error, sqlglot.ParseError) else []
+        line, col = source_location(sql, len(details[0]["start_context"]) if details else tokenizer._start)
+        raise Fence(f"{side}:{line}:{col} PARSE") from error
+    return LexedSQL(tokens, text, starts, ends, tokenizer._start)
+
+
+def parse_queries(old_sql: str, new_sql: str, snap: Snapshot, args: Namespace) -> tuple["Query", "Query"]:
+    old_lexed = tokenize_sql(old_sql, "old")
+    new_lexed = tokenize_sql(new_sql, "new")
+    old = Query(old_sql, "old", snap, args, check_outputs=False, _lexed=old_lexed)
+    new = Query(new_sql, "new", snap, args, check_outputs=False, _lexed=new_lexed)
+    if not old.output_names_ok or not new.output_names_ok:
+        raise ValueError("OUTPUT_NAME")
+    return old, new
+
+
 class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
-    def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace):
+    def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace, *, check_outputs: bool = True, _lexed: LexedSQL | None = None):
         self.sql, self.side, self.snap = sql, side, snap
         self.fact, self.fact_key = fold_ascii(args.fact).split(".")
         self.by, self.measure_name = fold_ascii(args.by), fold_ascii(args.measure)
+        lexed = tokenize_sql(sql, side) if _lexed is None else _lexed
         self.keywords = dict(snap.db.execute("SELECT keyword_name, keyword_category FROM duckdb_keywords()").fetchall())
         self.alias_id = rf"(?!(?:{'|'.join(k for k, c in self.keywords.items() if c in ('reserved','type_function'))}) )({ID}) "
         self.sources: list[Source] = []
@@ -82,79 +167,31 @@ class Query:
         self.partition: dict[str, str] = {}
         self.orders: dict[str, list[tuple[Column, str, str]]] = {}
         self.plain_text: set[tuple[str, str]] = set()
-        self.text, self.i, self.starts, self.ends = "", 0, {0: 0}, {0: 0}
+        self.text, self.i, self.starts, self.ends = lexed.text, 0, lexed.starts, lexed.ends
         dialect = sqlglot.Dialect.get_or_raise("duckdb")
-        tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
         try:
-            tokens = tokenizer.tokenize(sql)
-            end = 0
-            for token in tokens:
-                self.validate_gap(end, token.start)
-                token_end = token.end + 1
-                raw = sql[token.start:token_end]
-                if token.token_type == sqlglot.TokenType.STRING and len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
-                    norm = " ".join(raw.split())
-                else:
-                    if token.token_type == sqlglot.TokenType.IDENTIFIER:
-                        ok = raw.isascii() and _QUOTED_NAME.fullmatch(raw) is not None
-                    elif token.token_type == sqlglot.TokenType.VAR:
-                        ok = raw.isascii() and _PLAIN_NAME.fullmatch(raw) is not None
-                    else:
-                        ok = raw.isascii() and _SAFE_TOKEN.fullmatch(raw) is not None
-                    if not ok:
-                        raise self.identifier_error(token.start)
-                    norm = " ".join(fold_ascii(raw).split())
-                self.starts[len(self.text)] = token.start
-                self.text += norm + " "
-                self.ends[len(self.text)] = token_end
-                end = max(end, token_end)
-            self.validate_gap(end, len(sql))
-            self.starts[len(self.text)] = len(sql)
             for at in self.items("with "):
                 self.dimension(self.read(self.alias_id + r"as \( ")[0].strip('"'), at)
             self.select(True)
-            self.outputs(self.by, self.measure_name)
+            output_names_ok = self.outputs(self.by, self.measure_name)
             self.take("; ")
             self.require(self.i == len(self.text), "TRAILING_SQL")
-            trees = dialect.parser(error_message_context=len(sql)).parse(tokens, sql)
+            trees = dialect.parser(error_message_context=len(sql)).parse(lexed.tokens, sql)
             self.require(len(trees) == 1 and isinstance(trees[0], sqlglot.exp.Select), "STATEMENT", 0)
+            self.output_names_ok = output_names_ok
+            if check_outputs and not output_names_ok:
+                raise ValueError("OUTPUT_NAME")
             self.tree = trees[0]
             self.relations = {n for n, _ in self.scans.values()} - self.ctes.keys()
-            _ORIGINALS[self] = snapshot_query(self)
+            if output_names_ok:
+                _ORIGINALS[self] = snapshot_query(self)
         except sqlglot.errors.SqlglotError as error:
             details = error.errors if isinstance(error, sqlglot.ParseError) else []
-            line, col = self.location(len(details[0]["start_context"]) if details else tokenizer._start)
+            line, col = self.location(len(details[0]["start_context"]) if details else lexed.last_start)
             raise Fence(f"{side}:{line}:{col} PARSE") from error
 
     def location(self, i: int) -> tuple[int, int]:
         return source_location(self.sql, i)
-
-    def identifier_error(self, offset: int) -> Fence:
-        # IDENTIFIER covers invalid identifiers, unsafe separators, and non-ASCII SQL outside string literals.
-        line, col = self.location(offset)
-        return Fence(f"{self.side}:{line}:{col} IDENTIFIER")
-
-    def validate_gap(self, start: int, end: int) -> None:
-        # SQLGlot skips characters that DuckDB can read as part of an identifier
-        # and can desync on nested block comments.
-        while start < end:
-            part = _GAP_PART.match(self.sql, start, end)
-            if part is None:
-                if self.sql[start].isspace() or not self.sql[start].isascii():
-                    raise self.identifier_error(start)
-                line, col = self.location(start)
-                raise Fence(f"{self.side}:{line}:{col} PARSE")
-            start = part.end()
-            if part[0] == "/*":
-                depth = 1
-                for delimiter in _BLOCK_COMMENT_DELIMITER.finditer(self.sql, start, end):
-                    depth += 1 if delimiter[0] == "/*" else -1
-                    if depth == 0:
-                        start = delimiter.end()
-                        break
-                else:
-                    line, col = self.location(part.start())
-                    raise Fence(f"{self.side}:{line}:{col} PARSE")
 
     def mark(self, kind: str, start: int) -> Source:
         begin, end = self.starts[start], self.ends[self.i]
@@ -307,7 +344,7 @@ class Query:
         self.require(self.i == self.end, "PROJECTION")
         self.i = resume
 
-    def outputs(self, by: str, measure: str) -> None:
+    def outputs(self, by: str, measure: str) -> bool:
         self.measure: list[Column] = []
         self.group_index = self.measure_index = 0
         resume, self.i = self.i, self.projection
@@ -342,5 +379,4 @@ class Query:
         self.i = resume
         self.read("group by ")
         self.require(self.column(group, group_alias) == group, "GROUP", resume)
-        if not names:
-            raise ValueError("OUTPUT_NAME")
+        return names

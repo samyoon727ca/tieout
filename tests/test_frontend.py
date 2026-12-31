@@ -5,7 +5,7 @@ import pytest
 import sqlglot
 from conftest import SIMPLE
 
-from tieout.core.frontend import Column, Query
+from tieout.core.frontend import Column, Query, parse_queries
 from tieout.core.snapshot import Fence, connect, fold_ascii, snapshot
 
 AREA = "select o.region as area, sum(o.amount) as revenue from orders o group by area"
@@ -449,17 +449,24 @@ def test_unsupported_quoted_ascii_identifiers_rejected(case, ident):
 def test_non_ascii_cli_output_contract_and_precedence(case):
     case.execute("alter table orders add column k varchar; update orders set k = region")
     sql_k_group = "select k, sum(amount) as revenue from orders group by k"
+    sql_k_group_alias = "select region as k, sum(amount) as revenue from orders group by region"
     sql_k_measure = "select region, sum(amount) as k from orders group by region"
 
     # Valid ASCII SQL with non-ASCII --by / --measure must not fold to match 'k'.
     case.queries(sql_k_group, sql_k_group)
     assert case.reject(2, "--by", "\u212a", "--measure", "revenue") == "OUTPUT_NAME\n"
+    assert case.reject(2, "--by", "\u0130", "--measure", "revenue") == "OUTPUT_NAME\n"
+    assert case.reject(2, "--by", "\u017f", "--measure", "revenue") == "OUTPUT_NAME\n"
     assert case.reject(2, "--by", "\u212a", "--measure", "k") == "OUTPUT_NAME\n"
+    assert case.reject(2, "--by", "k", "--measure", "\u212a") == "OUTPUT_NAME\n"
     assert case.reject(2, "--by", "\u212a", "--measure", "\u212a") == "CONTRACT\n"
     case.queries(sql_k_measure, sql_k_measure)
     assert case.reject(2, "--by", "region", "--measure", "\u212a") == "OUTPUT_NAME\n"
+    assert case.reject(2, "--by", "region", "--measure", "\u0130") == "OUTPUT_NAME\n"
+    assert case.reject(2, "--by", "region", "--measure", "\u017f") == "OUTPUT_NAME\n"
+    assert case.reject(2, "--by", "region", "--measure", "k\u2028") == "OUTPUT_NAME\n"
 
-    # When the SQL itself uses a non-ASCII output alias, exit 6 IDENTIFIER takes precedence over exit 2.
+    # When either SQL file uses an unsupported identifier, exit 6 IDENTIFIER takes precedence over exit 2.
     sql_bad_by = "SELECT region AS \u212a, SUM(amount) AS revenue FROM orders GROUP BY region"
     case.queries(sql_bad_by, SIMPLE)
     assert case.reject(6, "--by", "\u212a", "--measure", "revenue") == "old:1:18 IDENTIFIER\n"
@@ -469,6 +476,36 @@ def test_non_ascii_cli_output_contract_and_precedence(case):
     assert case.reject(6, "--by", "region", "--measure", "\u212a") == "old:1:31 IDENTIFIER\n"
     case.queries(SIMPLE, sql_bad_measure)
     assert case.reject(6, "--by", "region", "--measure", "revenue") == "new:1:31 IDENTIFIER\n"
+    assert case.reject(6, "--by", "region", "--measure", "\u212a") == "new:1:31 IDENTIFIER\n"
+
+    # Valid ASCII old SQL must not raise OUTPUT_NAME before invalid new SQL is validated.
+    for old_sql, new_sql, by_arg, measure_arg, expected in (
+        (sql_k_measure, sql_k_measure.replace("as k", "as \u212a"), "region", "\u212a", "new:1:31 IDENTIFIER"),
+        (sql_k_measure, sql_k_measure.replace("as k", 'as "\u212a"'), "region", "\u212a", "new:1:31 IDENTIFIER"),
+        (sql_k_measure, sql_k_measure.replace("as k", "as \u017f"), "region", "\u017f", "new:1:31 IDENTIFIER"),
+        (sql_k_measure, sql_k_measure.replace("as k", "as k\u2028"), "region", "k\u2028", "new:1:32 IDENTIFIER"),
+        (sql_k_group, "select k, sum(amount) as \u212a from orders group by k", "k", "\u212a", "new:1:26 IDENTIFIER"),
+        (sql_k_group_alias, sql_k_group_alias.replace("as k", "as \u212a"), "\u212a", "revenue", "new:1:18 IDENTIFIER"),
+        (sql_k_group, sql_k_group_alias.replace("as k", 'as "\u212a"'), "\u212a", "revenue", "new:1:18 IDENTIFIER"),
+        (sql_k_group, sql_k_group_alias.replace("as k", "as \u0130"), "\u0130", "revenue", "new:1:18 IDENTIFIER"),
+        (sql_k_group_alias, "select region as \u212a, sum(amount) as revenue from orders group by \u212a", "\u212a", "revenue", "new:1:18 IDENTIFIER"),
+        (SIMPLE, SIMPLE.replace("as revenue", 'as "bad col"'), "region", "bad col", "new:1:31 IDENTIFIER"),
+        (sql_k_measure, SIMPLE + " having count(*) > 1", "region", "revenue", "new:1:67 TRAILING_SQL"),
+        (sql_k_measure + " having count(*) > 1", SIMPLE, "region", "revenue", "old:1:61 TRAILING_SQL"),
+    ):
+        case.queries(old_sql, new_sql)
+        assert case.reject(6, "--by", by_arg, "--measure", measure_arg) == f"{expected}\n"
+
+    # Unit checks for parse_queries precedence and direct Query default OUTPUT_NAME enforcement.
+    args = case.args()
+    args.measure = "\u212a"
+    with snapshot(args) as snap:
+        with pytest.raises(Fence, match=r"^new:1:31 IDENTIFIER$"):
+            parse_queries(sql_k_measure, sql_bad_measure, snap, args)
+        with pytest.raises(ValueError, match=r"^OUTPUT_NAME$"):
+            parse_queries(sql_k_measure, sql_k_measure, snap, args)
+        with pytest.raises(ValueError, match=r"^OUTPUT_NAME$"):
+            Query(sql_k_measure, "old", snap, args)
 
 
 def test_mixed_case_ascii_and_unicode_literals_and_comments_supported(case):
