@@ -380,6 +380,7 @@ def test_block_comment_desync_rejected_and_valid_comments_accepted(case):
     with snapshot(case.args()) as snap:
         for loc, bad in (
             ("1:1", f"/*/* */ {SIMPLE}"),
+            ("1:8", SIMPLE.replace("region", "/*/*\u212a*/*/ region", 1)),
             ("1:18", f"/* a /* b */* */ SELECT 2 /* */ */ {SIMPLE}"),
             ("1:67", f"{SIMPLE} /*/* */"),
         ):
@@ -387,12 +388,15 @@ def test_block_comment_desync_rejected_and_valid_comments_accepted(case):
                 Query(bad, "old", snap, case.args())
         for good in (
             f"/* outer /* inner */ outer */ {SIMPLE}",
+            SIMPLE.replace("region", "/* /*\u212a*/ */ region", 1),
             f"-- comment\r{SIMPLE}",
         ):
             query = Query(good, "old", snap, case.args())
             assert snap.db.execute(query.sql).fetchall()
     case.queries(f"/*/* */ {SIMPLE}", SIMPLE)
     assert case.reject(6) == "old:1:1 PARSE\n"
+    case.queries(SIMPLE.replace("region", "/*/*\u212a*/*/ region", 1), SIMPLE)
+    assert case.reject(6) == "old:1:8 PARSE\n"
 
 
 @pytest.mark.parametrize("kind,loc,template,char,quoted,side", [
@@ -506,6 +510,113 @@ def test_non_ascii_cli_output_contract_and_precedence(case):
             parse_queries(sql_k_measure, sql_k_measure, snap, args)
         with pytest.raises(ValueError, match=r"^OUTPUT_NAME$"):
             Query(sql_k_measure, "old", snap, args)
+        bad_fact_args = case.args()
+        bad_fact_args.fact = "orders"
+        with pytest.raises(Fence, match=r"^old:1:31 IDENTIFIER$"):
+            Query(sql_bad_measure, "old", snap, bad_fact_args)
+
+
+def test_non_ascii_cli_fact_contract_and_precedence(case):
+    case.execute("""
+        CREATE OR REPLACE TABLE Orders (
+            "\u212a" INTEGER, "\u0130" INTEGER, "\u017f" INTEGER, "bad col" INTEGER,
+            region VARCHAR, amount DECIMAL(12,2)
+        );
+        INSERT INTO Orders VALUES
+            (1, 11, 21, 31, 'East', 10.00),
+            (2, 12, 22, 32, 'West', 20.00),
+            (3, 13, 23, 33, 'East', 30.00),
+            (4, 14, 24, 34, 'North', 40.00),
+            (5, 15, 25, 35, 'South', 50.00);
+        CREATE TABLE "\u212a" (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO "\u212a" VALUES (1, 'East', 10.00), (2, 'West', 20.00);
+        CREATE TABLE "\u0130" (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO "\u0130" VALUES (1, 'East', 10.00), (2, 'West', 20.00);
+        CREATE TABLE "\u017f" (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO "\u017f" VALUES (1, 'East', 10.00), (2, 'West', 20.00);
+        CREATE TABLE "bad table" (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO "bad table" VALUES (1, 'East', 10.00), (2, 'West', 20.00);
+        CREATE TABLE k (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO k VALUES (1, 'East', 10.00), (2, 'West', 20.00);
+    """)
+
+    # Non-ASCII or unsupported fact columns referenced in SQL must fail with exit 6 IDENTIFIER on either side.
+    col_cases = (
+        ("orders.\u212a", '"\u212a"'),
+        ("orders.\u212a", "\u212a"),
+        ("orders.\u0130", '"\u0130"'),
+        ("orders.\u0130", "\u0130"),
+        ("orders.\u017f", '"\u017f"'),
+        ("orders.\u017f", "\u017f"),
+        ("orders.bad col", '"bad col"'),
+    )
+    with connect(str(case.db), read_only=True) as db:
+        for _, tok in col_cases:
+            sql = f"select region, sum(amount) as revenue from orders where {tok} is not null group by region"
+            assert db.execute(sql).fetchall()
+
+    for fact_arg, tok in col_cases:
+        sql = f"select region, sum(amount) as revenue from orders where {tok} is not null group by region"
+        case.queries(sql, SIMPLE)
+        assert case.reject(6, fact=fact_arg) == "old:1:57 IDENTIFIER\n"
+        case.queries(SIMPLE, sql)
+        assert case.reject(6, fact=fact_arg) == "new:1:57 IDENTIFIER\n"
+        crlf_sql = (
+            "select region, sum(amount) as revenue\r\n"
+            "from orders\r\n"
+            f"  where {tok} is not null\r\n"
+            "group by region"
+        )
+        case.queries(SIMPLE, crlf_sql)
+        assert case.reject(6, fact=fact_arg) == "new:3:9 IDENTIFIER\n"
+
+    # Non-ASCII or unsupported fact tables referenced in SQL must fail with exit 6 IDENTIFIER before snapshot lookup.
+    table_cases = (
+        ("\u212a.id", '"\u212a"'),
+        ("\u212a.id", "\u212a"),
+        ("\u0130.id", '"\u0130"'),
+        ("\u0130.id", "\u0130"),
+        ("\u017f.id", '"\u017f"'),
+        ("\u017f.id", "\u017f"),
+        ("bad table.id", '"bad table"'),
+    )
+    with connect(str(case.db), read_only=True) as db:
+        for _, tok in table_cases:
+            sql = f"select region, sum(amount) as revenue from {tok} group by region"
+            assert db.execute(sql).fetchall()
+
+    for fact_arg, tok in table_cases:
+        sql = f"select region, sum(amount) as revenue from {tok} group by region"
+        case.queries(sql, SIMPLE)
+        assert case.reject(6, fact=fact_arg) == "old:1:44 IDENTIFIER\n"
+        case.queries(SIMPLE, sql)
+        assert case.reject(6, fact=fact_arg) == "new:1:44 IDENTIFIER\n"
+
+    # SQL identifier violations also take precedence over equal --by/--measure contract rejection.
+    sql_dup_unicode = "select region as \u212a, sum(amount) as \u212a from orders group by region"
+    case.queries(sql_dup_unicode, SIMPLE)
+    assert case.reject(6, "--by", "\u212a", "--measure", "\u212a") == "old:1:18 IDENTIFIER\n"
+    case.queries(SIMPLE, sql_dup_unicode)
+    assert case.reject(6, "--by", "\u212a", "--measure", "\u212a") == "new:1:18 IDENTIFIER\n"
+
+    # When both SQL files are valid ASCII, unsupported --fact identifiers still fail cleanly with exit 2 CONTRACT.
+    case.queries(SIMPLE, SIMPLE)
+    for fact_arg in ("orders.\u212a", "orders.\u0130", "orders.\u017f", "orders.bad col", "\u212a.id", "\u0130.id", "\u017f.id", "bad table.id"):
+        assert case.reject(2, fact=fact_arg) == "CONTRACT\n"
+    sql_k = "select region, sum(amount) as revenue from k group by region"
+    case.queries(sql_k, sql_k)
+    assert case.reject(2, fact="\u212a.id") == "CONTRACT\n"
+
+    # Even when a table has both ASCII k and Unicode K columns (which collide under DuckDB lower()),
+    # SQL referencing "K" fails before snapshot catalog inspection with exit 6 IDENTIFIER.
+    case.execute("ALTER TABLE Orders ADD COLUMN k INTEGER; UPDATE Orders SET k = \"\u212a\"")
+    sql_kelvin_col = 'select region, sum(amount) as revenue from orders where "\u212a" is not null group by region'
+    case.queries(sql_kelvin_col, SIMPLE)
+    assert case.reject(6, fact="orders.\u212a") == "old:1:57 IDENTIFIER\n"
+    case.queries(SIMPLE, sql_kelvin_col)
+    assert case.reject(6, fact="orders.\u212a") == "new:1:57 IDENTIFIER\n"
+    case.queries(SIMPLE, SIMPLE)
+    assert case.reject(2, fact="orders.\u212a") == "CONTRACT\n"
 
 
 def test_mixed_case_ascii_and_unicode_literals_and_comments_supported(case):

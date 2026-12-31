@@ -151,9 +151,9 @@ class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
     def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace, *, check_outputs: bool = True, _lexed: LexedSQL | None = None):
         self.sql, self.side, self.snap = sql, side, snap
+        lexed = tokenize_sql(sql, side) if _lexed is None else _lexed
         self.fact, self.fact_key = fold_ascii(args.fact).split(".")
         self.by, self.measure_name = fold_ascii(args.by), fold_ascii(args.measure)
-        lexed = tokenize_sql(sql, side) if _lexed is None else _lexed
         self.keywords = dict(snap.db.execute("SELECT keyword_name, keyword_category FROM duckdb_keywords()").fetchall())
         self.alias_id = rf"(?!(?:{'|'.join(k for k, c in self.keywords.items() if c in ('reserved','type_function'))}) )({ID}) "
         self.sources: list[Source] = []

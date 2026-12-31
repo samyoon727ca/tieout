@@ -97,12 +97,14 @@ one or two direct ordering columns. Filters support conjunctions of simple
 column-to-literal comparisons and NULL tests on the fact and ordinary
 dimensions. Measure lookups must be single-valued. SQL identifiers must be ASCII
 (`[A-Za-z_][A-Za-z_0-9]*`, unquoted or double-quoted) with ASCII-only case
-folding; Unicode is allowed in single-quoted string literals and SQL comments.
-An exit-6 `IDENTIFIER` diagnostic covers invalid or non-ASCII identifiers,
-unsafe whitespace or separator characters (including BOMs), and non-ASCII tokens
-outside supported single-quoted string literals and comments (such as Unicode
-`E'...'` strings, dollar-quoted strings, or non-ASCII misspelled keywords). See
-the exhaustive grammar and fences in [CHARTER.md §3.3](CHARTER.md#33-supported-sql).
+folding; Unicode is allowed in single-quoted string literals and SQL comments
+(nested block comments with adjacent delimiters such as `/*/*...*/*/` are
+rejected with `PARSE` due to SQLGlot's tokenizer). An exit-6 `IDENTIFIER`
+diagnostic covers invalid or non-ASCII identifiers, unsafe whitespace or
+separator characters (including BOMs), and non-ASCII tokens outside supported
+single-quoted string literals and comments (such as Unicode `E'...'` strings,
+dollar-quoted strings, or non-ASCII misspelled keywords). See the exhaustive
+grammar and fences in [CHARTER.md §3.3](CHARTER.md#33-supported-sql).
 
 Tieout uses local inputs, read-only snapshot access and an in-memory session.
 Certification is specific to the captured snapshot, fact grain, measure and SQL
