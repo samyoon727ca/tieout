@@ -1,10 +1,12 @@
+from decimal import Decimal
+
 import duckdb
 import pytest
 import sqlglot
 from conftest import SIMPLE
 
 from tieout.core.frontend import Column, Query
-from tieout.core.snapshot import connect, snapshot
+from tieout.core.snapshot import Fence, connect, fold_ascii, snapshot
 
 AREA = "select o.region as area, sum(o.amount) as revenue from orders o group by area"
 DEDUPE = """-- SQL source, including original capitalization
@@ -246,3 +248,322 @@ def test_v15_renamed_cte_key(case):
         source, = [s for s, c in query.refs.items() if c.alias == "d" and c.name == "customer"]
         assert sql[source.start:source.end] == "d.key_col"
         assert source.side == "new"
+
+
+def test_fold_ascii():
+    assert fold_ascii("Orders_123") == "orders_123"
+    assert fold_ascii("ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz_0123456789") == (
+        "abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_0123456789"
+    )
+    for char in ("\u212a", "\u0130", "\u017f"):
+        assert fold_ascii(char) == char
+    assert fold_ascii("Orders_\u212a\u0130\u017f") == "orders_\u212a\u0130\u017f"
+
+
+UNICODE_POSITIONS = [
+    ("cte_name", "1:6", (
+        "WITH {tok} AS (SELECT customer, label FROM addresses)\n"
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o JOIN {tok} d ON o.customer = d.customer\n"
+        "GROUP BY d.label"
+    )),
+    ("base_table", "3:6", (
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o\n"
+        "JOIN {tok} d ON o.customer = d.customer\n"
+        "GROUP BY d.label"
+    )),
+    ("table_alias", "2:16", (
+        "SELECT region, SUM(amount) AS revenue\n"
+        "FROM orders AS {tok}\n"
+        "GROUP BY region"
+    )),
+    ("column_name", "3:7", (
+        "SELECT region, SUM(amount) AS revenue\n"
+        "FROM orders\n"
+        "WHERE {tok} > 0\n"
+        "GROUP BY region"
+    )),
+    ("cte_col_alias", "2:29", (
+        "WITH dim AS (\n"
+        "  SELECT customer, label AS {tok} FROM addresses\n"
+        ")\n"
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o JOIN dim d ON o.customer = d.customer\n"
+        "GROUP BY d.label"
+    )),
+    ("group_output_alias", "1:18", (
+        "SELECT region AS {tok}, SUM(amount) AS revenue\n"
+        "FROM orders\n"
+        "GROUP BY region"
+    )),
+    ("measure_output_alias", "1:31", (
+        "SELECT region, SUM(amount) AS {tok}\n"
+        "FROM orders\n"
+        "GROUP BY region"
+    )),
+    ("partition_by", "4:20", (
+        "WITH latest AS (\n"
+        "  SELECT * FROM addresses AS a\n"
+        "  QUALIFY ROW_NUMBER() OVER (\n"
+        "    PARTITION BY a.{tok}\n"
+        "    ORDER BY a.updated DESC\n"
+        "  ) = 1\n"
+        ")\n"
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o JOIN latest d ON o.customer = d.customer\n"
+        "GROUP BY d.label"
+    )),
+    ("order_by", "5:16", (
+        "WITH latest AS (\n"
+        "  SELECT * FROM addresses AS a\n"
+        "  QUALIFY ROW_NUMBER() OVER (\n"
+        "    PARTITION BY a.customer\n"
+        "    ORDER BY a.{tok} DESC\n"
+        "  ) = 1\n"
+        ")\n"
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o JOIN latest d ON o.customer = d.customer\n"
+        "GROUP BY d.label"
+    )),
+    ("crlf_after_unicode_comment", "4:9", (
+        "-- \u212a \u0130 \u017f\r\n"
+        "SELECT region, SUM(amount) AS revenue\r\n"
+        "FROM orders\r\n"
+        "  WHERE {tok} > 0\r\n"
+        "GROUP BY region"
+    )),
+]
+
+
+@pytest.mark.parametrize("char", ["\u212a", "\u0130", "\u017f"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_unicode_identifiers_rejected_unit(case, char, quoted):
+    tok = f'"{char}"' if quoted else char
+    with snapshot(case.args()) as snap:
+        for _, loc, template in UNICODE_POSITIONS:
+            sql = template.format(tok=tok)
+            for side in ("old", "new"):
+                with pytest.raises(Fence, match=rf"^{side}:{loc} IDENTIFIER$"):
+                    Query(sql, side, snap, case.args())
+            crlf_sql = sql.replace("\n", "\r\n") if "\r\n" not in sql else sql
+            with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+                Query(crlf_sql, "new", snap, case.args())
+
+
+@pytest.mark.parametrize("kind,loc,template,char,quoted,side", [
+    ("cte_name", "1:6", UNICODE_POSITIONS[0][2], "\u212a", False, "old"),
+    ("cte_name", "1:6", UNICODE_POSITIONS[0][2], "\u212a", True, "new"),
+    ("base_table", "3:6", UNICODE_POSITIONS[1][2], "\u0130", False, "old"),
+    ("base_table", "3:6", UNICODE_POSITIONS[1][2], "\u0130", True, "new"),
+    ("table_alias", "2:16", UNICODE_POSITIONS[2][2], "\u017f", False, "old"),
+    ("table_alias", "2:16", UNICODE_POSITIONS[2][2], "\u017f", True, "new"),
+    ("column_name", "3:7", UNICODE_POSITIONS[3][2], "\u212a", False, "new"),
+    ("cte_col_alias", "2:29", UNICODE_POSITIONS[4][2], "\u0130", True, "old"),
+    ("group_output_alias", "1:18", UNICODE_POSITIONS[5][2], "\u017f", False, "old"),
+    ("measure_output_alias", "1:31", UNICODE_POSITIONS[6][2], "\u212a", True, "new"),
+    ("partition_by", "4:20", UNICODE_POSITIONS[7][2], "\u0130", False, "old"),
+    ("order_by", "5:16", UNICODE_POSITIONS[8][2], "\u017f", True, "new"),
+    ("crlf_after_unicode_comment", "4:9", UNICODE_POSITIONS[9][2], "\u212a", False, "old"),
+    ("crlf_after_unicode_comment", "4:9", UNICODE_POSITIONS[9][2], "\u0130", True, "new"),
+])
+def test_unicode_identifiers_rejected_cli(case, kind, loc, template, char, quoted, side):
+    tok = f'"{char}"' if quoted else char
+    bad_sql = template.format(tok=tok)
+    if side == "old":
+        case.queries(bad_sql, SIMPLE)
+    else:
+        case.queries(SIMPLE, bad_sql)
+    assert case.reject(6) == f"{side}:{loc} IDENTIFIER\n"
+
+
+@pytest.mark.parametrize("loc,sql", [
+    ("1:1", "\u017felect region, sum(amount) as revenue from orders group by region"),
+    ("1:15", "select region a\u017f region, sum(amount) as revenue from orders group by region"),
+    ("1:51", "select region, sum(amount) as revenue from orders group\u00a0by region"),
+])
+def test_non_ascii_non_identifier_tokens_rejected(case, loc, sql):
+    case.queries(SIMPLE, sql)
+    assert case.reject(6) == f"new:{loc} IDENTIFIER\n"
+
+
+@pytest.mark.parametrize("ident", ['"bad col"', '""', '"123"', '"a""b"', '"a.b"', '"a\nb"'])
+def test_unsupported_quoted_ascii_identifiers_rejected(case, ident):
+    sql = f"SELECT region, SUM(amount) AS revenue\nFROM orders\nWHERE {ident} > 0\nGROUP BY region"
+    with snapshot(case.args()) as snap, pytest.raises(Fence, match=r"^old:3:7 IDENTIFIER$"):
+        Query(sql, "old", snap, case.args())
+    case.queries(sql, SIMPLE)
+    assert case.reject(6) == "old:3:7 IDENTIFIER\n"
+    case.queries(SIMPLE, sql.replace("\n", "\r\n"))
+    assert case.reject(6) == "new:3:7 IDENTIFIER\n"
+
+
+def test_non_ascii_cli_output_contract_and_precedence(case):
+    case.execute("alter table orders add column k varchar; update orders set k = region")
+    sql_k_group = "select k, sum(amount) as revenue from orders group by k"
+    sql_k_measure = "select region, sum(amount) as k from orders group by region"
+
+    # Valid ASCII SQL with non-ASCII --by / --measure must not fold to match 'k'.
+    case.queries(sql_k_group, sql_k_group)
+    assert case.reject(2, "--by", "\u212a", "--measure", "revenue") == "OUTPUT_NAME\n"
+    assert case.reject(2, "--by", "\u212a", "--measure", "k") == "OUTPUT_NAME\n"
+    assert case.reject(2, "--by", "\u212a", "--measure", "\u212a") == "CONTRACT\n"
+    case.queries(sql_k_measure, sql_k_measure)
+    assert case.reject(2, "--by", "region", "--measure", "\u212a") == "OUTPUT_NAME\n"
+
+    # When the SQL itself uses a non-ASCII output alias, exit 6 IDENTIFIER takes precedence over exit 2.
+    sql_bad_by = "SELECT region AS \u212a, SUM(amount) AS revenue FROM orders GROUP BY region"
+    case.queries(sql_bad_by, SIMPLE)
+    assert case.reject(6, "--by", "\u212a", "--measure", "revenue") == "old:1:18 IDENTIFIER\n"
+
+    sql_bad_measure = "SELECT region, SUM(amount) AS \u212a FROM orders GROUP BY region"
+    case.queries(sql_bad_measure, sql_bad_measure)
+    assert case.reject(6, "--by", "region", "--measure", "\u212a") == "old:1:31 IDENTIFIER\n"
+    case.queries(SIMPLE, sql_bad_measure)
+    assert case.reject(6, "--by", "region", "--measure", "revenue") == "new:1:31 IDENTIFIER\n"
+
+
+def test_mixed_case_ascii_and_unicode_literals_and_comments_supported(case):
+    case.execute("""
+        CREATE OR REPLACE TABLE Orders(
+            ID INTEGER, CustomerID INTEGER, "Region" VARCHAR, Amount DECIMAL(12,2)
+        );
+        INSERT INTO Orders VALUES
+            (1, 10, '\u212aelvin', 10.00),
+            (2, 20, 'kelvin', 20.00),
+            (3, 30, '\u0130zmir', 30.00),
+            (4, 40, '\u017f', 40.00),
+            (5, 50, 'caf\u00e9', 50.00);
+        CREATE OR REPLACE TABLE Addresses(
+            CustomerID INTEGER, Label VARCHAR, Updated TIMESTAMP, Priority INTEGER
+        );
+        INSERT INTO Addresses VALUES
+            (10, '\u212aelvin', TIMESTAMP '2024-01-01 00:00:00', 1),
+            (20, 'kelvin', TIMESTAMP '2024-01-01 00:00:00', 1),
+            (30, '\u0130zmir', TIMESTAMP '2024-01-01 00:00:00', 1),
+            (40, '\u017f', TIMESTAMP '2024-01-01 00:00:00', 1),
+            (50, 'caf\u00e9', TIMESTAMP '2024-01-01 00:00:00', 1);
+    """)
+    old_sql = (
+        "-- \u212a \u0130 \u017f leading comment\r\n"
+        "WITH LatestAddr AS (\r\n"
+        "  SELECT CustomerID, Label FROM Addresses AS Addr\r\n"
+        "  WHERE Addr.Label <> '\u017f' AND Addr.Label <> 'caf\u00e9'\r\n"
+        "  QUALIFY ROW_NUMBER() OVER (\r\n"
+        "    PARTITION BY Addr.CustomerID ORDER BY Addr.Updated DESC, Addr.Priority\r\n"
+        "  ) = 1\r\n"
+        ")\r\n"
+        "/* \u212a \u0130 \u017f block comment */\r\n"
+        'SELECT Ord."Region", SUM(Ord.Amount) AS Revenue\r\n'
+        "FROM Orders AS Ord\r\n"
+        "LEFT JOIN LatestAddr AS Dim ON Ord.CustomerID = Dim.CustomerID\r\n"
+        "WHERE Ord.\"Region\" <> '\u0130zmir'\r\n"
+        "  AND Ord.\"Region\" <> 'missing'\r\n"
+        'GROUP BY Ord."Region"\r\n'
+    )
+    new_sql = old_sql.replace("<> 'missing'", "<> '\u212aelvin'")
+    case.queries(old_sql, old_sql)
+
+    args = case.args()
+    args.fact, args.by, args.measure = "Orders.ID", "Region", "Revenue"
+    with snapshot(args) as snap:
+        query = Query(old_sql, "old", snap, args)
+        for s in query.sources:
+            for offset, line, column in ((s.start, s.line, s.column), (s.end, s.end_line, s.end_column)):
+                assert (line, column) == (old_sql[:offset].count("\n") + 1, len(old_sql[:offset].split("\n")[-1]) + 1)
+            assert old_sql[s.start:s.end].strip() == old_sql[s.start:s.end] != ""
+
+        def slices(kind):
+            return [old_sql[s.start:s.end] for s in query.sources if s.kind == kind]
+
+        assert slices("scan") == ["Addresses AS Addr", "Orders AS Ord", "LatestAddr AS Dim"]
+        assert slices("projection") == ["CustomerID", "Label", 'Ord."Region"', "SUM(Ord.Amount) AS Revenue"]
+        assert slices("expression") == ["SUM(Ord.Amount)"]
+        assert slices("predicate") == [
+            "Addr.Label <> '\u017f'",
+            "Addr.Label <> 'caf\u00e9'",
+            "Ord.\"Region\" <> '\u0130zmir'",
+            "Ord.\"Region\" <> 'missing'",
+        ]
+        assert [p.test for p in query.filters["latestaddr"].values()] == ["<> '\u017f'", "<> 'caf\u00e9'"]
+        assert [p.test for p in query.predicates] == ["<> '\u0130zmir'", "<> 'missing'"]
+        expected_sources = [(*s[1:], old_sql[s.start:s.end]) for s in query.sources]
+
+    # Identical self-comparison with mixed-case ASCII contract & Unicode literals/data/comments.
+    run = case.cli("--by", "Region", "--measure", "Revenue", fact="Orders.ID", out=case.out)
+    assert run.returncode == 0 and not run.stderr
+    assert run.stdout.startswith("Phase 1 summary: identical\nCheck A: passed\n")
+    assert "Group '\u212aelvin' 10.00 \u2192 10.00 (delta 0.00)\n" in run.stdout
+    assert "Group 'kelvin' 20.00 \u2192 20.00 (delta 0.00)\n" in run.stdout
+    assert "Group '\u017f' 40.00 \u2192 40.00 (delta 0.00)\n" in run.stdout
+    assert "Group 'caf\u00e9' 50.00 \u2192 50.00 (delta 0.00)\n" in run.stdout
+    assert "Check B: passed\nCheck C: passed\n" in run.stdout
+    assert case.out.exists()
+    with connect(str(case.out), read_only=True) as db:
+        assert db.execute("SELECT * EXCLUDE (side, source_id) FROM sources WHERE side='old' ORDER BY source_id").fetchall() == expected_sources
+
+    # Changing the Unicode literal predicate to exclude '\u212aelvin' (while keeping ASCII 'kelvin')
+    # must detect exactly fact 1 and reconcile cleanly through replay and review inspection.
+    diff_out = case.root / "diff_review.duckdb"
+    case.queries(old_sql, new_sql)
+    diff = case.cli("--by", "Region", "--measure", "Revenue", fact="Orders.ID", out=diff_out)
+    assert diff.returncode == 1 and not diff.stderr
+    assert "Group '\u212aelvin' 10.00 \u2192 absent (delta -10.00)\n" in diff.stdout
+    assert "Group 'kelvin' 20.00 \u2192 20.00 (delta 0.00)\n" in diff.stdout
+    assert "Gross 10.00\nChanged facts 1\n" in diff.stdout
+    assert "Check B: passed\nCheck C: passed\n" in diff.stdout
+    shown = case.show(1, review=diff_out)
+    assert shown.returncode == 0 and not shown.stderr
+    assert repr("Ord.\"Region\" <> '\u212aelvin'") in shown.stdout
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_kelvin_cte_vs_base_table_offsetting_swap_rejected(case, threads):
+    case.execute("""
+        CREATE OR REPLACE TABLE orders(id INTEGER, customer INTEGER, amount DECIMAL(12,2));
+        INSERT INTO orders VALUES (1, 1, 100.00), (2, 2, 100.00);
+        CREATE TABLE k(customer INTEGER, label VARCHAR);
+        INSERT INTO k VALUES (1, 'East'), (2, 'West');
+        CREATE TABLE alt(customer INTEGER, label VARCHAR);
+        INSERT INTO alt VALUES (1, 'West'), (2, 'East');
+    """)
+    base_k_sql = (
+        "WITH \u212a AS (SELECT customer, label FROM alt)\n"
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o\n"
+        "JOIN k d ON o.customer = d.customer\n"
+        "GROUP BY d.label\n"
+    )
+    cte_kelvin_sql = (
+        "WITH \u212a AS (SELECT customer, label FROM alt)\n"
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o\n"
+        "JOIN \u212a d ON o.customer = d.customer\n"
+        "GROUP BY d.label\n"
+    )
+    ascii_alt_sql = (
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o\n"
+        "JOIN alt d ON o.customer = d.customer\n"
+        "GROUP BY d.label\n"
+    )
+
+    # Confirm in real DuckDB that grouped totals match identically while the two facts swap groups.
+    with connect(str(case.db), read_only=True) as db:
+        expected_totals = [("East", Decimal("100.00")), ("West", Decimal("100.00"))]
+        assert db.execute(f"SELECT * FROM ({base_k_sql}) ORDER BY region").fetchall() == expected_totals
+        assert db.execute(f"SELECT * FROM ({cte_kelvin_sql}) ORDER BY region").fetchall() == expected_totals
+        assert db.execute(
+            "WITH \u212a AS (SELECT customer, label FROM alt) "
+            "SELECT o.id, b.label, c.label FROM orders o "
+            "JOIN k b ON o.customer = b.customer "
+            "JOIN \u212a c ON o.customer = c.customer ORDER BY o.id"
+        ).fetchall() == [(1, "East", "West"), (2, "West", "East")]
+
+    # CTE-vs-base-table comparison fails before execution with exit 6 IDENTIFIER and no review file.
+    case.queries(base_k_sql, cte_kelvin_sql)
+    assert case.reject(6, "--threads", str(threads)) == "old:1:6 IDENTIFIER\n"
+
+    # Also verify when old.sql is pure ASCII and new.sql carries the Kelvin CTE.
+    case.queries(ascii_alt_sql, base_k_sql)
+    assert case.reject(6, "--threads", str(threads)) == "new:1:6 IDENTIFIER\n"

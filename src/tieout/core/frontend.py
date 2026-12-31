@@ -7,11 +7,13 @@ from weakref import WeakKeyDictionary
 import duckdb
 import sqlglot
 
-from .snapshot import NAME, Fence, Snapshot, Table
+from .snapshot import NAME, Fence, Snapshot, Table, fold_ascii
 
 INTEGER = {"TINYINT": 3, "SMALLINT": 5, "INTEGER": 10, "BIGINT": 19, "HUGEINT": 39}
 ID = rf'(?:{NAME}|"{NAME}")'
 DECIMAL = r"DECIMAL\((\d+),(\d+)\)"
+_PLAIN_NAME = re.compile(NAME)
+_QUOTED_NAME = re.compile(rf'"{NAME}"')
 
 class Source(NamedTuple):
     side: str
@@ -62,8 +64,8 @@ class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
     def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace):
         self.sql, self.side, self.snap = sql, side, snap
-        self.fact, self.fact_key = args.fact.lower().split(".")
-        self.by, self.measure_name = args.by.lower(), args.measure.lower()
+        self.fact, self.fact_key = fold_ascii(args.fact).split(".")
+        self.by, self.measure_name = fold_ascii(args.by), fold_ascii(args.measure)
         self.keywords = dict(snap.db.execute("SELECT keyword_name, keyword_category FROM duckdb_keywords()").fetchall())
         self.alias_id = rf"(?!(?:{'|'.join(k for k, c in self.keywords.items() if c in ('reserved','type_function'))}) )({ID}) "
         self.sources: list[Source] = []
@@ -83,14 +85,28 @@ class Query:
         try:
             tokens = tokenizer.tokenize(sql)
             for token in tokens:
+                raw = sql[token.start:token.end + 1]
+                if token.token_type == sqlglot.TokenType.STRING:
+                    norm = " ".join(raw.split())
+                else:
+                    if token.token_type == sqlglot.TokenType.IDENTIFIER:
+                        ok = raw.isascii() and _QUOTED_NAME.fullmatch(raw) is not None
+                    elif token.token_type == sqlglot.TokenType.VAR:
+                        ok = raw.isascii() and _PLAIN_NAME.fullmatch(raw) is not None
+                    else:
+                        ok = raw.isascii()
+                    if not ok:
+                        line, col = self.location(token.start)
+                        raise Fence(f"{self.side}:{line}:{col} IDENTIFIER")
+                    norm = " ".join(fold_ascii(raw).split())
                 self.starts[len(self.text)] = token.start
-                self.text += " ".join(sql[token.start:token.end+1].lower().split()) + " "
-                self.ends[len(self.text)] = token.end+1
+                self.text += norm + " "
+                self.ends[len(self.text)] = token.end + 1
             self.starts[len(self.text)] = len(sql)
             for at in self.items("with "):
                 self.dimension(self.read(self.alias_id + r"as \( ")[0].strip('"'), at)
             self.select(True)
-            self.outputs(args.by.lower(), args.measure.lower())
+            self.outputs(self.by, self.measure_name)
             self.take("; ")
             self.require(self.i == len(self.text), "TRAILING_SQL")
             trees = dialect.parser(error_message_context=len(sql)).parse(tokens, sql)
@@ -217,7 +233,7 @@ class Query:
                     self.read("(?:true|false) ")
                 else:
                     self.read("'(?:[^']|'')*' ")
-                    # Normalized tokens lose case and whitespace inside strings.
+                    # Normalized tokens collapse whitespace inside strings.
                     value = self.sql[self.starts[literal]+1:self.ends[self.i]-1].replace("''", "'")
                     suffix = self.text[test:literal] + "'" + value.replace("'", "''") + "'"
                     if col.type == "DATE" or col.type.startswith("TIMESTAMP"):

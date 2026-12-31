@@ -9,7 +9,7 @@ from .core.frontend import INTEGER, Query
 from .core.phase1 import Phase1Error, Phase1Summary, format_summary, run_phase1
 from .core.preflight import audit, prepare
 from .core.replay import ReplayError, bind_query, run_phase2
-from .core.snapshot import NAME, VERSIONS, Fence, local, snapshot
+from .core.snapshot import NAME, VERSIONS, Fence, fold_ascii, local, snapshot
 from .example import refactor
 
 
@@ -40,13 +40,13 @@ def main() -> int:
             print(rec.show_fact(args.review, args.fact) if args.fact is not None else rec.show_cohort(args.review, args.cohort))
             return 0
         args = parser.parse_args()
-        if not re.fullmatch(rf"{NAME}\.{NAME}", args.fact) or args.evidence_budget < 0 or not args.measure or args.by.lower() == args.measure.lower():
+        if not re.fullmatch(rf"{NAME}\.{NAME}", args.fact) or args.evidence_budget < 0 or not args.measure or fold_ascii(args.by) == fold_ascii(args.measure):
             raise ValueError("CONTRACT")
         with snapshot(args) as snap:
             if args.threads is not None:
                 snap.db.execute("SET threads = ?", [args.threads])
             old, new = (Query(p.read_bytes().decode(), side, snap, args) for p, side in zip(snap.paths, ("old", "new"), strict=True))
-            name, key = args.fact.lower().split(".")
+            name, key = fold_ascii(args.fact).split(".")
             fact = snap.tables[name]
             if fact.columns.get(key) not in INTEGER or old.family != new.family:
                 raise ValueError("CONTRACT")

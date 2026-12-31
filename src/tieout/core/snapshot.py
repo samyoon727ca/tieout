@@ -14,6 +14,12 @@ from tieout import __version__
 VERSIONS = (__version__, duckdb.__version__, version("sqlglot"))
 SETTINGS = ("autoinstall_known_extensions", "autoload_known_extensions", "allow_community_extensions")
 NAME = r"[A-Za-z_][A-Za-z_0-9]*"
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def fold_ascii(value: str) -> str:
+    return value.translate(_ASCII_LOWER)
+
 
 class Fence(ValueError): ...
 
