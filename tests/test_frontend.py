@@ -334,6 +334,7 @@ UNICODE_POSITIONS = [
         "GROUP BY region"
     )),
 ]
+UNICODE_TOKEN_GAPS = ("\u0085", "\u1680", "\u2028", "\u2029")
 
 
 @pytest.mark.parametrize("char", ["\u212a", "\u0130", "\u017f"])
@@ -349,6 +350,49 @@ def test_unicode_identifiers_rejected_unit(case, char, quoted):
             crlf_sql = sql.replace("\n", "\r\n") if "\r\n" not in sql else sql
             with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
                 Query(crlf_sql, "new", snap, case.args())
+
+
+@pytest.mark.parametrize("char", (*UNICODE_TOKEN_GAPS, "\u00a0", "\u2000", "\u3000", "\x0b", "\x1f"))
+def test_unicode_token_gaps_rejected_unit(case, char):
+    cte_after = (
+        f"-- {char} in a comment\r\n"
+        f"WITH k{char} AS (SELECT customer, label FROM addresses)\r\n"
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\r\n"
+        "FROM orders o JOIN k d ON o.customer = d.customer\r\n"
+        "GROUP BY d.label"
+    )
+    cte_before = cte_after.replace(f"WITH k{char}", f"WITH {char}k")
+    cte_middle = cte_after.replace(f"WITH k{char}", f"WITH k{char}a")
+    with snapshot(case.args()) as snap:
+        for loc, query in (
+            ("2:7", cte_after),
+            ("2:6", cte_before),
+            ("2:7", cte_middle),
+            ("2:1", f"-- {char}\r\n{char}{SIMPLE}"),
+            ("2:1", f"{SIMPLE}; -- {char}\r\n{char}"),
+            ("1:51", SIMPLE.replace("group by", f"group{char}by")),
+        ):
+            with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+                Query(query, "new", snap, case.args())
+
+
+def test_block_comment_desync_rejected_and_valid_comments_accepted(case):
+    with snapshot(case.args()) as snap:
+        for loc, bad in (
+            ("1:1", f"/*/* */ {SIMPLE}"),
+            ("1:18", f"/* a /* b */* */ SELECT 2 /* */ */ {SIMPLE}"),
+            ("1:67", f"{SIMPLE} /*/* */"),
+        ):
+            with pytest.raises(Fence, match=rf"^old:{loc} PARSE$"):
+                Query(bad, "old", snap, case.args())
+        for good in (
+            f"/* outer /* inner */ outer */ {SIMPLE}",
+            f"-- comment\r{SIMPLE}",
+        ):
+            query = Query(good, "old", snap, case.args())
+            assert snap.db.execute(query.sql).fetchall()
+    case.queries(f"/*/* */ {SIMPLE}", SIMPLE)
+    assert case.reject(6) == "old:1:1 PARSE\n"
 
 
 @pytest.mark.parametrize("kind,loc,template,char,quoted,side", [
@@ -381,6 +425,10 @@ def test_unicode_identifiers_rejected_cli(case, kind, loc, template, char, quote
     ("1:1", "\u017felect region, sum(amount) as revenue from orders group by region"),
     ("1:15", "select region a\u017f region, sum(amount) as revenue from orders group by region"),
     ("1:51", "select region, sum(amount) as revenue from orders group\u00a0by region"),
+    ("1:51", "select region, sum(amount) as revenue from orders group\x0bby region"),
+    ("1:1", "\ufeff" + SIMPLE),
+    ("1:66", SIMPLE.replace("group by", "where region = E'\u212a' group by")),
+    ("1:66", SIMPLE.replace("group by", "where region = $$\u212a$$ group by")),
 ])
 def test_non_ascii_non_identifier_tokens_rejected(case, loc, sql):
     case.queries(SIMPLE, sql)
@@ -444,6 +492,7 @@ def test_mixed_case_ascii_and_unicode_literals_and_comments_supported(case):
             (40, '\u017f', TIMESTAMP '2024-01-01 00:00:00', 1),
             (50, 'caf\u00e9', TIMESTAMP '2024-01-01 00:00:00', 1);
     """)
+    missing = "".join(UNICODE_TOKEN_GAPS)
     old_sql = (
         "-- \u212a \u0130 \u017f leading comment\r\n"
         "WITH LatestAddr AS (\r\n"
@@ -453,15 +502,15 @@ def test_mixed_case_ascii_and_unicode_literals_and_comments_supported(case):
         "    PARTITION BY Addr.CustomerID ORDER BY Addr.Updated DESC, Addr.Priority\r\n"
         "  ) = 1\r\n"
         ")\r\n"
-        "/* \u212a \u0130 \u017f block comment */\r\n"
+        f"/* \u212a \u0130 \u017f /* nested {missing} */ {missing} */\r\n"
         'SELECT Ord."Region", SUM(Ord.Amount) AS Revenue\r\n'
         "FROM Orders AS Ord\r\n"
         "LEFT JOIN LatestAddr AS Dim ON Ord.CustomerID = Dim.CustomerID\r\n"
         "WHERE Ord.\"Region\" <> '\u0130zmir'\r\n"
-        "  AND Ord.\"Region\" <> 'missing'\r\n"
-        'GROUP BY Ord."Region"\r\n'
+        f"  AND Ord.\"Region\" <> '{missing}'\r\n"
+        f'GROUP BY Ord."Region" -- {missing}\r\n'
     )
-    new_sql = old_sql.replace("<> 'missing'", "<> '\u212aelvin'")
+    new_sql = old_sql.replace(f"<> '{missing}'", "<> '\u212aelvin'")
     case.queries(old_sql, old_sql)
 
     args = case.args()
@@ -483,10 +532,10 @@ def test_mixed_case_ascii_and_unicode_literals_and_comments_supported(case):
             "Addr.Label <> '\u017f'",
             "Addr.Label <> 'caf\u00e9'",
             "Ord.\"Region\" <> '\u0130zmir'",
-            "Ord.\"Region\" <> 'missing'",
+            f"Ord.\"Region\" <> '{missing}'",
         ]
         assert [p.test for p in query.filters["latestaddr"].values()] == ["<> '\u017f'", "<> 'caf\u00e9'"]
-        assert [p.test for p in query.predicates] == ["<> '\u0130zmir'", "<> 'missing'"]
+        assert [p.test for p in query.predicates] == ["<> '\u0130zmir'", f"<> '{missing}'"]
         expected_sources = [(*s[1:], old_sql[s.start:s.end]) for s in query.sources]
 
     # Identical self-comparison with mixed-case ASCII contract & Unicode literals/data/comments.
@@ -518,7 +567,11 @@ def test_mixed_case_ascii_and_unicode_literals_and_comments_supported(case):
 
 
 @pytest.mark.parametrize("threads", [1, 4])
-def test_kelvin_cte_vs_base_table_offsetting_swap_rejected(case, threads):
+@pytest.mark.parametrize("cte_name,column", [
+    ("\u212a", 6),
+    *((f"k{char}", 7) for char in UNICODE_TOKEN_GAPS),
+])
+def test_unicode_cte_vs_base_table_offsetting_swap_rejected(case, threads, cte_name, column):
     case.execute("""
         CREATE OR REPLACE TABLE orders(id INTEGER, customer INTEGER, amount DECIMAL(12,2));
         INSERT INTO orders VALUES (1, 1, 100.00), (2, 2, 100.00);
@@ -528,19 +581,13 @@ def test_kelvin_cte_vs_base_table_offsetting_swap_rejected(case, threads):
         INSERT INTO alt VALUES (1, 'West'), (2, 'East');
     """)
     base_k_sql = (
-        "WITH \u212a AS (SELECT customer, label FROM alt)\n"
+        f"WITH {cte_name} AS (SELECT customer, label FROM alt)\n"
         "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
         "FROM orders o\n"
         "JOIN k d ON o.customer = d.customer\n"
         "GROUP BY d.label\n"
     )
-    cte_kelvin_sql = (
-        "WITH \u212a AS (SELECT customer, label FROM alt)\n"
-        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
-        "FROM orders o\n"
-        "JOIN \u212a d ON o.customer = d.customer\n"
-        "GROUP BY d.label\n"
-    )
+    cte_sql = base_k_sql.replace("JOIN k d", f"JOIN {cte_name} d")
     ascii_alt_sql = (
         "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
         "FROM orders o\n"
@@ -552,18 +599,18 @@ def test_kelvin_cte_vs_base_table_offsetting_swap_rejected(case, threads):
     with connect(str(case.db), read_only=True) as db:
         expected_totals = [("East", Decimal("100.00")), ("West", Decimal("100.00"))]
         assert db.execute(f"SELECT * FROM ({base_k_sql}) ORDER BY region").fetchall() == expected_totals
-        assert db.execute(f"SELECT * FROM ({cte_kelvin_sql}) ORDER BY region").fetchall() == expected_totals
+        assert db.execute(f"SELECT * FROM ({cte_sql}) ORDER BY region").fetchall() == expected_totals
         assert db.execute(
-            "WITH \u212a AS (SELECT customer, label FROM alt) "
+            f"WITH {cte_name} AS (SELECT customer, label FROM alt) "
             "SELECT o.id, b.label, c.label FROM orders o "
             "JOIN k b ON o.customer = b.customer "
-            "JOIN \u212a c ON o.customer = c.customer ORDER BY o.id"
+            f"JOIN {cte_name} c ON o.customer = c.customer ORDER BY o.id"
         ).fetchall() == [(1, "East", "West"), (2, "West", "East")]
 
-    # CTE-vs-base-table comparison fails before execution with exit 6 IDENTIFIER and no review file.
-    case.queries(base_k_sql, cte_kelvin_sql)
-    assert case.reject(6, "--threads", str(threads)) == "old:1:6 IDENTIFIER\n"
-
-    # Also verify when old.sql is pure ASCII and new.sql carries the Kelvin CTE.
+    # In the reported bypass, the valid old query and the CTE in new both read alt.
+    # DuckDB reads k in new, so equal totals hide the two changed facts.
     case.queries(ascii_alt_sql, base_k_sql)
-    assert case.reject(6, "--threads", str(threads)) == "new:1:6 IDENTIFIER\n"
+    assert case.reject(6, "--threads", str(threads)) == f"new:1:{column} IDENTIFIER\n"
+
+    case.queries(base_k_sql, cte_sql)
+    assert case.reject(6, "--threads", str(threads)) == f"old:1:{column} IDENTIFIER\n"

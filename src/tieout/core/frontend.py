@@ -14,6 +14,9 @@ ID = rf'(?:{NAME}|"{NAME}")'
 DECIMAL = r"DECIMAL\((\d+),(\d+)\)"
 _PLAIN_NAME = re.compile(NAME)
 _QUOTED_NAME = re.compile(rf'"{NAME}"')
+_SAFE_TOKEN = re.compile(r"[ \t\n\r\f\x21-\x7e]+")
+_GAP_PART = re.compile(r"[ \t\n\r\f]+|--[^\r\n]*|/\*")
+_BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 
 class Source(NamedTuple):
     side: str
@@ -84,9 +87,12 @@ class Query:
         tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
         try:
             tokens = tokenizer.tokenize(sql)
+            end = 0
             for token in tokens:
-                raw = sql[token.start:token.end + 1]
-                if token.token_type == sqlglot.TokenType.STRING:
+                self.validate_gap(end, token.start)
+                token_end = token.end + 1
+                raw = sql[token.start:token_end]
+                if token.token_type == sqlglot.TokenType.STRING and len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
                     norm = " ".join(raw.split())
                 else:
                     if token.token_type == sqlglot.TokenType.IDENTIFIER:
@@ -94,14 +100,15 @@ class Query:
                     elif token.token_type == sqlglot.TokenType.VAR:
                         ok = raw.isascii() and _PLAIN_NAME.fullmatch(raw) is not None
                     else:
-                        ok = raw.isascii()
+                        ok = raw.isascii() and _SAFE_TOKEN.fullmatch(raw) is not None
                     if not ok:
-                        line, col = self.location(token.start)
-                        raise Fence(f"{self.side}:{line}:{col} IDENTIFIER")
+                        raise self.identifier_error(token.start)
                     norm = " ".join(fold_ascii(raw).split())
                 self.starts[len(self.text)] = token.start
                 self.text += norm + " "
-                self.ends[len(self.text)] = token.end + 1
+                self.ends[len(self.text)] = token_end
+                end = max(end, token_end)
+            self.validate_gap(end, len(sql))
             self.starts[len(self.text)] = len(sql)
             for at in self.items("with "):
                 self.dimension(self.read(self.alias_id + r"as \( ")[0].strip('"'), at)
@@ -121,6 +128,33 @@ class Query:
 
     def location(self, i: int) -> tuple[int, int]:
         return source_location(self.sql, i)
+
+    def identifier_error(self, offset: int) -> Fence:
+        # IDENTIFIER covers invalid identifiers, unsafe separators, and non-ASCII SQL outside string literals.
+        line, col = self.location(offset)
+        return Fence(f"{self.side}:{line}:{col} IDENTIFIER")
+
+    def validate_gap(self, start: int, end: int) -> None:
+        # SQLGlot skips characters that DuckDB can read as part of an identifier
+        # and can desync on nested block comments.
+        while start < end:
+            part = _GAP_PART.match(self.sql, start, end)
+            if part is None:
+                if self.sql[start].isspace() or not self.sql[start].isascii():
+                    raise self.identifier_error(start)
+                line, col = self.location(start)
+                raise Fence(f"{self.side}:{line}:{col} PARSE")
+            start = part.end()
+            if part[0] == "/*":
+                depth = 1
+                for delimiter in _BLOCK_COMMENT_DELIMITER.finditer(self.sql, start, end):
+                    depth += 1 if delimiter[0] == "/*" else -1
+                    if depth == 0:
+                        start = delimiter.end()
+                        break
+                else:
+                    line, col = self.location(part.start())
+                    raise Fence(f"{self.side}:{line}:{col} PARSE")
 
     def mark(self, kind: str, start: int) -> Source:
         begin, end = self.starts[start], self.ends[self.i]
