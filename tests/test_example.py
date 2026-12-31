@@ -242,8 +242,8 @@ with duckdb.connect('snap.duckdb', read_only=True, config=flags) as db:
     ):
         bad = subprocess.run([tieout, "show", *bad_args], cwd=demo, env=env, capture_output=True, timeout=30, check=False)
         assert bad.returncode == 2 and bad.stdout == b"" and needle in bad.stderr, bad
-    assert b"--cohort NAME" in run([tieout, "--help"], 0)
-    assert b"--cohort NAME" in run([tieout, "show", "--help"], 0)
+    assert b"--cohort NAME" in b" ".join(run([tieout, "--help"], 0).split())
+    assert b"--cohort NAME" in b" ".join(run([tieout, "show", "--help"], 0).split())
     assert review.read_bytes() == before_show
     assert run([tieout, "old.sql", "old.sql", "--db", "snap.duckdb", *FLAGS], 0) == report(False)
     tie_line = "Active harmful tie qualify {0}:3:5-3:97 join {0}:7:1-7:47 partition='1' members=[('addresses', 0), ('addresses', 1)] affected facts=37 exposed base value=18420.00\n"
