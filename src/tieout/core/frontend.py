@@ -14,6 +14,7 @@ ID = rf'(?:{NAME}|"{NAME}")'
 DECIMAL = r"DECIMAL\((\d+),(\d+)\)"
 _PLAIN_NAME = re.compile(NAME)
 _QUOTED_NAME = re.compile(rf'"{NAME}"')
+_DOLLAR_NAME = re.compile(rb"[A-Za-z_0-9\x80-\xff]+\$")
 _SAFE_TOKEN = re.compile(r"[ \t\n\r\f\x21-\x7e]+")
 _GAP_PART = re.compile(r"[ \t\n\r\f]+|--[^\r\n]*|/\*")
 _BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
@@ -102,6 +103,14 @@ def _validate_gap(sql: str, side: str, start: int, end: int) -> None:
 
 
 def tokenize_sql(sql: str, side: str) -> LexedSQL:
+    # SQLGlot can split a DuckDB identifier at '$' or mistake '$$' for a string.
+    # DuckDB's lexer skips comments and returns token starts in UTF-8 bytes.
+    if "$" in sql:
+        encoded = sql.encode()
+        for offset, kind in duckdb.tokenize(sql):
+            if kind == duckdb.token_type.identifier and _DOLLAR_NAME.match(encoded, offset):
+                raise _identifier_error(sql, side, len(encoded[:offset].decode()))
+
     dialect = sqlglot.Dialect.get_or_raise("duckdb")
     tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
     text, starts, ends = "", {0: 0}, {0: 0}

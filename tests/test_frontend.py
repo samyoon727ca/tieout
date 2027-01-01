@@ -71,6 +71,9 @@ def test_v14_tail(case, suffix):
     *(("3:50 TEMPORAL_LITERAL", DEDUPE.replace("a.priority > 0", f"a.updated = '{v}'")) for v in ("not a date", "infinity", "-infinity")),
     ("1:16 GROUP_TYPE", SIMPLE.replace("region,", "region, id,")),
     ("1:57 TYPE", SIMPLE.replace("group by", "where bad <> 'NaN' group by")),
+    *(("1:66 GRAMMAR", SIMPLE.replace("group by", f"where region = {literal} group by"))
+      for literal in ("$$bad$key$$", "$tag$bad$key$tag$")),
+    ("1:66 PARSE", SIMPLE.replace("group by", "where region = $$bad$key group by")),
     ("1:62 GRAMMAR", SIMPLE.replace("group by", "where id > 1e3 group by")),
     *(("1:66 PRECISION", SIMPLE.replace("group by", f"where amount = {value} group by"))
       for value in ("9"*38, "1." + "9"*37, "1." + "9"*29)),
@@ -337,9 +340,9 @@ UNICODE_POSITIONS = [
 UNICODE_TOKEN_GAPS = ("\u0085", "\u1680", "\u2028", "\u2029")
 
 
-@pytest.mark.parametrize("char", ["\u212a", "\u0130", "\u017f"])
+@pytest.mark.parametrize("char", ["\u212a", "\u0130", "\u017f", "\u212a$$", "bad$key"])
 @pytest.mark.parametrize("quoted", [False, True])
-def test_unicode_identifiers_rejected_unit(case, char, quoted):
+def test_unsupported_identifiers_rejected_unit(case, char, quoted):
     tok = f'"{char}"' if quoted else char
     with snapshot(case.args()) as snap:
         for _, loc, template in UNICODE_POSITIONS:
@@ -350,6 +353,21 @@ def test_unicode_identifiers_rejected_unit(case, char, quoted):
             crlf_sql = sql.replace("\n", "\r\n") if "\r\n" not in sql else sql
             with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
                 Query(crlf_sql, "new", snap, case.args())
+
+
+def test_dollars_in_literals_and_comments(case):
+    sql = (
+        "-- bad$key ' \u212a$$\r\n"
+        "select region, sum(amount) as revenue from orders /* outer /* bad$key */ \u212a$$ */\r\n"
+        "where region <> 'it''s \u212a$$ and bad$key' group by region"
+    )
+    with snapshot(case.args()) as snap:
+        query = Query(sql, "old", snap, case.args())
+        assert query.predicates[0].test == "<> 'it''s \u212a$$ and bad$key'"
+        assert snap.db.execute(query.sql).fetchall()
+    case.queries(sql, sql)
+    run = case.cli()
+    assert run.returncode == 0 and not run.stderr
 
 
 @pytest.mark.parametrize("char", (*UNICODE_TOKEN_GAPS, "\u00a0", "\u2000", "\u3000", "\x0b", "\x1f"))
@@ -520,14 +538,14 @@ def test_non_ascii_cli_fact_contract_and_precedence(case):
     case.execute("""
         CREATE OR REPLACE TABLE Orders (
             "\u212a" INTEGER, "\u0130" INTEGER, "\u017f" INTEGER, "bad col" INTEGER,
-            region VARCHAR, amount DECIMAL(12,2)
+            "\u212a$$" INTEGER, "bad$key" INTEGER, region VARCHAR, amount DECIMAL(12,2)
         );
         INSERT INTO Orders VALUES
-            (1, 11, 21, 31, 'East', 10.00),
-            (2, 12, 22, 32, 'West', 20.00),
-            (3, 13, 23, 33, 'East', 30.00),
-            (4, 14, 24, 34, 'North', 40.00),
-            (5, 15, 25, 35, 'South', 50.00);
+            (1, 11, 21, 31, 41, 51, 'East', 10.00),
+            (2, 12, 22, 32, 42, 52, 'West', 20.00),
+            (3, 13, 23, 33, 43, 53, 'East', 30.00),
+            (4, 14, 24, 34, 44, 54, 'North', 40.00),
+            (5, 15, 25, 35, 45, 55, 'South', 50.00);
         CREATE TABLE "\u212a" (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
         INSERT INTO "\u212a" VALUES (1, 'East', 10.00), (2, 'West', 20.00);
         CREATE TABLE "\u0130" (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
@@ -549,6 +567,8 @@ def test_non_ascii_cli_fact_contract_and_precedence(case):
         ("orders.\u017f", '"\u017f"'),
         ("orders.\u017f", "\u017f"),
         ("orders.bad col", '"bad col"'),
+        ("orders.\u212a$$", "\u212a$$"),
+        ("orders.bad$key", "bad$key"),
     )
     with connect(str(case.db), read_only=True) as db:
         for _, tok in col_cases:
@@ -567,6 +587,8 @@ def test_non_ascii_cli_fact_contract_and_precedence(case):
             f"  where {tok} is not null\r\n"
             "group by region"
         )
+        case.queries(crlf_sql, SIMPLE)
+        assert case.reject(6, fact=fact_arg) == "old:3:9 IDENTIFIER\n"
         case.queries(SIMPLE, crlf_sql)
         assert case.reject(6, fact=fact_arg) == "new:3:9 IDENTIFIER\n"
 
