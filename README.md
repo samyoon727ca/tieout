@@ -102,7 +102,7 @@ folding; Unicode is allowed in single-quoted string literals and SQL comments
 block comments with adjacent delimiters such as `/*/*...*/*/` are rejected with
 `PARSE` due to SQLGlot's tokenizer). An exit-6 `IDENTIFIER` diagnostic covers
 invalid, non-ASCII, or string-quoted identifiers (including single-quoted names
-in `WITH`, `AS`, `FROM`, `JOIN`, `USING`, and column-alias positions), unsafe
+in `WITH`, `AS`, `FROM`, `JOIN`, `USING`, prefix-alias, and column-alias positions), unsafe
 whitespace or separator characters (including BOMs), and non-ASCII tokens
 outside supported single-quoted string literals and comments (such as Unicode
 `E'...'` strings, dollar-quoted strings, or non-ASCII misspelled keywords). See

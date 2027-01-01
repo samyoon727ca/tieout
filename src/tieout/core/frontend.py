@@ -6,6 +6,7 @@ from weakref import WeakKeyDictionary
 
 import duckdb
 import sqlglot
+from sqlglot.dialects.duckdb import DuckDB
 
 from .snapshot import NAME, Fence, Snapshot, Table, fold_ascii
 
@@ -18,6 +19,7 @@ _SAFE_TOKEN = re.compile(r"[ \t\n\r\f\x21-\x7e]+")
 _GAP_PART = re.compile(r"[ \t\n\r\f]+|--[^\r\n]*|/\*")
 _BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 _LINE_BREAK = re.compile(r"[\r\n]")
+_LINE_BREAK_SEQ = re.compile(r"\r\n|[\r\n]")
 _DIGITS = r"[0-9]++(?:_[0-9]++)*+"
 _DOLLAR_DELIM = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9\x80-\U0010ffff]*+)?\$")
 _DOLLAR_PARAM = re.compile(rf"\${_DIGITS}")
@@ -52,8 +54,6 @@ _CLAUSE_ENDERS = frozenset({
     sqlglot.TokenType.INTERSECT,
     sqlglot.TokenType.EXCEPT,
     sqlglot.TokenType.SEMICOLON,
-    sqlglot.TokenType.SET,
-    sqlglot.TokenType.VALUES,
 })
 _TEMPORAL_WITH = frozenset({
     sqlglot.TokenType.TIMESTAMPNTZ,
@@ -149,6 +149,53 @@ def _validate_gap(sql: str, side: str, start: int, end: int) -> None:
                 raise Fence(f"{side}:{line}:{col} PARSE")
 
 
+def _scan_escape_string(sql: str, start: int) -> int | None:
+    """Scan a DuckDB E'...' / e'...' string starting at start, returning its exclusive end or None."""
+    i, n = start + 2, len(sql)
+    while True:
+        while i < n:
+            c = sql[i]
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                i += 2
+            elif c == "'":
+                i += 1
+                if i < n and sql[i] == "'":
+                    i += 1
+                else:
+                    break
+            else:
+                i += 1
+        else:
+            return None
+        if (cont := _ESCAPE_CONT.match(sql, i)) is None:
+            break
+        i = cont.end()
+    return i
+
+
+class _DuckDBTokenizer(DuckDB.Tokenizer):
+    def _scan_string(self, start: str) -> bool:
+        if start in ("e'", "E'"):
+            end = _scan_escape_string(self.sql, self._start)
+            if end is None:
+                raise sqlglot.errors.TokenError(f"Missing ' from {self._line}:{self._start}")
+            raw = self.sql[self._start:end]
+            if breaks := _LINE_BREAK_SEQ.findall(raw):
+                self._line += len(breaks)
+                self._col = len(raw) - max(raw.rfind("\n"), raw.rfind("\r")) - 1
+            else:
+                self._col += len(raw) - 1
+            self._current = end
+            self._end = end >= self.size
+            self._char = self.sql[end - 1]
+            self._peek = "" if self._end else self.sql[end]
+            self._add(sqlglot.TokenType.BYTE_STRING, raw[2:-1])
+            return True
+        return super()._scan_string(start)
+
+
 def _find_dollar_identifier(sql: str) -> int | None:
     """Return the first unquoted DuckDB identifier offset containing '$' without invoking DuckDB."""
     i, n = 0, len(sql)
@@ -179,27 +226,9 @@ def _find_dollar_identifier(sql: str) -> int | None:
                 else:
                     break
         elif ch in ("E", "e") and i + 1 < n and sql[i + 1] == "'":
-            i += 2
-            while True:
-                while i < n:
-                    c = sql[i]
-                    if c == "\\":
-                        if i + 1 >= n:
-                            return None
-                        i += 2
-                    elif c == "'":
-                        i += 1
-                        if i < n and sql[i] == "'":
-                            i += 1
-                        else:
-                            break
-                    else:
-                        i += 1
-                else:
-                    return None
-                if (cont := _ESCAPE_CONT.match(sql, i)) is None:
-                    break
-                i = cont.end()
+            if (end := _scan_escape_string(sql, i)) is None:
+                return None
+            i = end
         elif ch == "$":
             if delim := _DOLLAR_DELIM.match(sql, i):
                 close = sql.find(delim[0], delim.end())
@@ -245,15 +274,43 @@ class _NameContext:
         self.frames = [_Frame("query", "expr", "expr")]
         self.prev_type: sqlglot.TokenType | None = None
 
-    def is_quoted_name(self, token_type: sqlglot.TokenType, folded: str, is_string: bool) -> bool:
+    def is_quoted_name(
+        self,
+        token_type: sqlglot.TokenType,
+        folded: str,
+        is_string: bool,
+        next_type: sqlglot.TokenType | None = None,
+    ) -> bool:
         frame = self.frames[-1]
         prev_type = self.prev_type
         self.prev_type = token_type
 
         if token_type == sqlglot.TokenType.R_PAREN:
-            if len(self.frames) > 1:
+            if len(self.frames) > 1 and frame.kind not in ("brace", "bracket"):
                 closed = self.frames.pop()
                 self.frames[-1].mode = closed.after_close
+            return False
+
+        if token_type == sqlglot.TokenType.R_BRACE:
+            if len(self.frames) > 1 and frame.kind == "brace":
+                closed = self.frames.pop()
+                self.frames[-1].mode = closed.after_close
+            return False
+
+        if token_type == sqlglot.TokenType.R_BRACKET:
+            if len(self.frames) > 1 and frame.kind == "bracket":
+                closed = self.frames.pop()
+                self.frames[-1].mode = closed.after_close
+            return False
+
+        if token_type == sqlglot.TokenType.L_BRACE:
+            after = "expr" if frame.mode in ("alias", "from_as") else frame.mode
+            self.frames.append(_Frame("brace", "expr", after))
+            return False
+
+        if token_type == sqlglot.TokenType.L_BRACKET:
+            after = "expr" if frame.mode in ("alias", "from_as") else frame.mode
+            self.frames.append(_Frame("bracket", "expr", after))
             return False
 
         if frame.kind == "names":
@@ -280,6 +337,15 @@ class _NameContext:
                 self.frames.append(_Frame("query", "expr", after))
             return False
 
+        if frame.kind in ("brace", "bracket"):
+            if frame.mode == "alias":
+                if is_string:
+                    return True
+                frame.mode = "expr"
+            elif token_type == sqlglot.TokenType.ALIAS and prev_type != sqlglot.TokenType.DOT:
+                frame.mode = "alias"
+            return False
+
         if frame.mode == "alias":
             if is_string:
                 return True
@@ -297,6 +363,9 @@ class _NameContext:
                     frame.mode = "alias"
                 return False
 
+        if is_string and next_type == sqlglot.TokenType.COLON:
+            return True
+
         mode = frame.mode
         if mode == "from_as":
             if is_string:
@@ -305,7 +374,11 @@ class _NameContext:
             return False
 
         if mode == "cte_name":
-            if token_type == sqlglot.TokenType.RECURSIVE and prev_type == sqlglot.TokenType.WITH:
+            if (
+                token_type == sqlglot.TokenType.RECURSIVE
+                and prev_type == sqlglot.TokenType.WITH
+                and next_type not in (sqlglot.TokenType.ALIAS, sqlglot.TokenType.L_PAREN)
+            ):
                 return False
             if is_string:
                 return True
@@ -331,6 +404,15 @@ class _NameContext:
                 return False
             frame.mode = "expr"
         elif mode == "from_target":
+            if is_string:
+                return True
+            if next_type == sqlglot.TokenType.COLON and token_type not in (
+                sqlglot.TokenType.COMMA,
+                sqlglot.TokenType.FROM,
+                sqlglot.TokenType.JOIN,
+            ):
+                frame.mode = "from_table"
+                return False
             if token_type in (
                 sqlglot.TokenType.LATERAL,
                 sqlglot.TokenType.ONLY,
@@ -340,12 +422,14 @@ class _NameContext:
                 sqlglot.TokenType.TABLE,
             ):
                 return False
-            if is_string:
-                return True
             if token_type == sqlglot.TokenType.ALIAS:
                 frame.mode = "from_as"
                 return False
-            if _is_clause_ender(token_type, folded) or token_type == sqlglot.TokenType.WITH:
+            if (
+                _is_clause_ender(token_type, folded)
+                or token_type == sqlglot.TokenType.WITH
+                or (token_type == sqlglot.TokenType.VALUES and next_type == sqlglot.TokenType.L_PAREN)
+            ):
                 frame.mode = "expr"
             else:
                 frame.mode = "from_table"
@@ -354,6 +438,9 @@ class _NameContext:
             frame.mode = "from_table"
             return False
         elif mode in ("from_table", "from_item", "from_alias"):
+            if mode == "from_table" and token_type == sqlglot.TokenType.COLON:
+                frame.mode = "from_target"
+                return False
             if mode == "from_table" and token_type == sqlglot.TokenType.DOT:
                 frame.mode = "from_dot"
                 return False
@@ -363,7 +450,9 @@ class _NameContext:
             if token_type in (sqlglot.TokenType.COMMA, sqlglot.TokenType.JOIN):
                 frame.mode = "from_target"
                 return False
-            if token_type in _JOIN_MODIFIERS:
+            if token_type in _JOIN_MODIFIERS and (
+                next_type == sqlglot.TokenType.JOIN or next_type in _JOIN_MODIFIERS
+            ):
                 frame.mode = "from_item"
                 return False
             if token_type == sqlglot.TokenType.ON:
@@ -393,7 +482,9 @@ class _NameContext:
             if token_type == sqlglot.TokenType.ALIAS and prev_type != sqlglot.TokenType.DOT:
                 frame.mode = "alias"
                 return False
-            if token_type in (sqlglot.TokenType.COMMA, sqlglot.TokenType.JOIN):
+            if token_type == sqlglot.TokenType.COMMA or (
+                token_type == sqlglot.TokenType.JOIN and prev_type != sqlglot.TokenType.DOT
+            ):
                 frame.mode = "from_target"
                 return False
             if _is_clause_ender(token_type, folded):
@@ -450,61 +541,69 @@ def tokenize_sql(sql: str, side: str) -> LexedSQL:
     dollar_start = _find_dollar_identifier(sql) if "$" in sql else None
     source = sql if dollar_start is None else sql[:dollar_start]
 
-    dialect = sqlglot.Dialect.get_or_raise("duckdb")
-    tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
-    text, starts, ends = "", {0: 0}, {0: 0}
-    name_context = _NameContext()
+    tokenizer = _DuckDBTokenizer(use_rs_tokenizer=False)
+    parse_error: sqlglot.errors.SqlglotError | None = None
+    error_offset = 0
     try:
         tokens = tokenizer.tokenize(source)
-        end = 0
-        for token in tokens:
-            _validate_gap(source, side, end, token.start)
-            token_end = token.end + 1
-            raw = source[token.start:token_end]
-            is_single_string = (
-                token.token_type == sqlglot.TokenType.STRING
-                and len(raw) >= 2
-                and raw[0] == "'"
-                and raw[-1] == "'"
-            )
-            if is_single_string:
-                if name_context.is_quoted_name(token.token_type, "", True):
-                    raise _identifier_error(source, side, token.start)
-                norm = " ".join(raw.split())
-            else:
-                if token.token_type == sqlglot.TokenType.IDENTIFIER:
-                    ok = raw.isascii() and _QUOTED_NAME.fullmatch(raw) is not None
-                elif token.token_type == sqlglot.TokenType.VAR:
-                    ok = raw.isascii() and _PLAIN_NAME.fullmatch(raw) is not None
-                else:
-                    ok = raw.isascii() and _SAFE_TOKEN.fullmatch(raw) is not None
-                if not ok:
-                    raise _identifier_error(source, side, token.start)
-                folded = fold_ascii(raw)
-                is_quoted_str = token.token_type in _QUOTED_NAME_STRING_TYPES
-                if name_context.is_quoted_name(token.token_type, folded, is_quoted_str):
-                    raise _identifier_error(source, side, token.start)
-                norm = " ".join(folded.split())
-            starts[len(text)] = token.start
-            text += norm + " "
-            ends[len(text)] = token_end
-            end = max(end, token_end)
-        _validate_gap(source, side, end, len(source))
-        if dollar_start is not None:
-            raise _identifier_error(sql, side, dollar_start)
-        starts[len(text)] = len(sql)
     except sqlglot.errors.SqlglotError as error:
+        parse_error = error
+        tokens = tokenizer.tokens
         details = error.errors if isinstance(error, sqlglot.ParseError) else []
-        line, col = source_location(source, len(details[0]["start_context"]) if details else tokenizer._start)
-        raise Fence(f"{side}:{line}:{col} PARSE") from error
+        error_offset = len(details[0]["start_context"]) if details else tokenizer._start
+
+    text, starts, ends = "", {0: 0}, {0: 0}
+    name_context = _NameContext()
+    end = 0
+    for index, token in enumerate(tokens):
+        _validate_gap(source, side, end, token.start)
+        token_end = token.end + 1
+        raw = source[token.start:token_end]
+        next_type = tokens[index + 1].token_type if index + 1 < len(tokens) else None
+        is_single_string = (
+            token.token_type == sqlglot.TokenType.STRING
+            and len(raw) >= 2
+            and raw[0] == "'"
+            and raw[-1] == "'"
+        )
+        if is_single_string:
+            if name_context.is_quoted_name(token.token_type, "", True, next_type):
+                raise _identifier_error(source, side, token.start)
+            norm = " ".join(raw.split())
+        else:
+            if token.token_type == sqlglot.TokenType.IDENTIFIER:
+                ok = raw.isascii() and _QUOTED_NAME.fullmatch(raw) is not None
+            elif token.token_type == sqlglot.TokenType.VAR:
+                ok = raw.isascii() and _PLAIN_NAME.fullmatch(raw) is not None
+            else:
+                ok = raw.isascii() and _SAFE_TOKEN.fullmatch(raw) is not None
+            if not ok:
+                raise _identifier_error(source, side, token.start)
+            folded = fold_ascii(raw)
+            is_quoted_str = token.token_type in _QUOTED_NAME_STRING_TYPES
+            if name_context.is_quoted_name(token.token_type, folded, is_quoted_str, next_type):
+                raise _identifier_error(source, side, token.start)
+            norm = " ".join(folded.split())
+        starts[len(text)] = token.start
+        text += norm + " "
+        ends[len(text)] = token_end
+        end = max(end, token_end)
+    if parse_error is not None:
+        _validate_gap(source, side, end, error_offset)
+        line, col = source_location(source, error_offset)
+        raise Fence(f"{side}:{line}:{col} PARSE") from parse_error
+    _validate_gap(source, side, end, len(source))
+    if dollar_start is not None:
+        raise _identifier_error(sql, side, dollar_start)
+    starts[len(text)] = len(sql)
     return LexedSQL(tokens, text, starts, ends, tokenizer._start)
 
 
 def parse_queries(old_sql: str, new_sql: str, snap: Snapshot, args: Namespace) -> tuple["Query", "Query"]:
-    old_lexed = tokenize_sql(old_sql, "old")
-    new_lexed = tokenize_sql(new_sql, "new")
-    old = Query(old_sql, "old", snap, args, check_outputs=False, _lexed=old_lexed)
-    new = Query(new_sql, "new", snap, args, check_outputs=False, _lexed=new_lexed)
+    tokenize_sql(old_sql, "old")
+    tokenize_sql(new_sql, "new")
+    old = Query(old_sql, "old", snap, args, check_outputs=False)
+    new = Query(new_sql, "new", snap, args, check_outputs=False)
     if not old.output_names_ok or not new.output_names_ok:
         raise ValueError("OUTPUT_NAME")
     return old, new
@@ -512,9 +611,9 @@ def parse_queries(old_sql: str, new_sql: str, snap: Snapshot, args: Namespace) -
 
 class Query:
     """Consume whole SQLGlot tokens. Source IDs refer to half-open slices of the original."""
-    def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace, *, check_outputs: bool = True, _lexed: LexedSQL | None = None):
+    def __init__(self, sql: str, side: str, snap: Snapshot, args: Namespace, *, check_outputs: bool = True):
         self.sql, self.side, self.snap = sql, side, snap
-        lexed = tokenize_sql(sql, side) if _lexed is None else _lexed
+        lexed = tokenize_sql(sql, side)
         self.fact, self.fact_key = fold_ascii(args.fact).split(".")
         self.by, self.measure_name = fold_ascii(args.by), fold_ascii(args.measure)
         self.keywords = dict(snap.db.execute("SELECT keyword_name, keyword_category FROM duckdb_keywords()").fetchall())

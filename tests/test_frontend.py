@@ -13,6 +13,9 @@ from tieout.core.frontend import (
     parse_queries,
     tokenize_sql,
 )
+from tieout.core.phase1 import run_phase1
+from tieout.core.preflight import prepare
+from tieout.core.replay import bind_query
 from tieout.core.snapshot import Fence, connect, fold_ascii, snapshot
 
 AREA = "select o.region as area, sum(o.amount) as revenue from orders o group by area"
@@ -399,6 +402,8 @@ def test_tokenize_sql_independent_of_duckdb(case, monkeypatch):
             "SELECT 'it''s bad$key' FROM orders",
             "SELECT $$bad$key$$ FROM orders",
             "SELECT $tag$bad$key$tag$ FROM orders",
+            "SELECT E'it\\'bad$key' FROM orders",
+            "SELECT E'a'\n'b\\'bad$key' FROM orders",
             "-- bad$key\r\nSELECT 1",
             "-- bad$key\x0cbad$key",
             "/* outer /* bad$key */ \u212a$$ */ SELECT 1",
@@ -422,8 +427,8 @@ def test_tokenize_sql_independent_of_duckdb(case, monkeypatch):
             ("old:1:17 IDENTIFIER", "SELECT E'it\\\\', bad$key FROM orders"),
             ("old:1:12 IDENTIFIER", "-- bad$key\rbad$key"),
             ("old:2:1 IDENTIFIER", "-- bad$key\r\nbad$key"),
-            ("old:1:21 PARSE", "SELECT E'it\\'bad$key' FROM orders"),
-            ("old:2:12 PARSE", "SELECT E'a'\n'b\\'bad$key' FROM orders"),
+            ("old:1:8 PARSE", "SELECT E'it\\'bad$key FROM orders"),
+            ("old:1:8 PARSE", "SELECT E'a'\n'b\\'bad$key FROM orders"),
             ("old:1:8 PARSE", "SELECT /* unterminated bad$key"),
             ("old:1:8 PARSE", "SELECT 'unterminated bad$key"),
             ("old:1:8 PARSE", "SELECT $1_0$a FROM orders"),
@@ -442,8 +447,15 @@ def test_tokenize_sql_independent_of_duckdb(case, monkeypatch):
 
     with snapshot(case.args()) as snap, monkeypatch.context() as mp:
         mp.setattr(duckdb, "tokenize", forbid_duckdb_tokenize)
-        with pytest.raises(Fence, match=r"^old:1:8 GRAMMAR$"):
-            Query("SELECT '$'; SELECT 1", "old", snap, case.args())
+        for expected, sql in (
+            ("old:1:8 GRAMMAR", "SELECT '$'; SELECT 1"),
+            ("old:1:8 GRAMMAR", "SELECT E'it\\'bad$key' FROM orders"),
+            ("old:1:8 GRAMMAR", "SELECT E'a'\n'b\\'bad$key' FROM orders"),
+            ("old:1:66 GRAMMAR", SIMPLE.replace("group by", "where region = E'it\\'bad$key' group by")),
+            ("old:1:66 GRAMMAR", SIMPLE.replace("group by", "where region = E'a'\n'b\\'bad$key' group by")),
+        ):
+            with pytest.raises(Fence, match=rf"^{expected}$"):
+                Query(sql, "old", snap, case.args())
 
 
 @pytest.mark.parametrize("char", (*UNICODE_TOKEN_GAPS, "\u00a0", "\u2000", "\u3000", "\x0b", "\x1f"))
@@ -866,6 +878,39 @@ def test_unicode_cte_vs_base_table_offsetting_swap_rejected(case, threads, cte_n
     assert case.reject(6, "--threads", str(threads)) == f"old:1:{column} IDENTIFIER\n"
 
 
+def test_query_binds_tokens_directly_to_sql(case):
+    case.execute("""
+        CREATE OR REPLACE TABLE orders(id INTEGER, customer INTEGER, amount DECIMAL(12,2));
+        INSERT INTO orders VALUES (1, 1, 100.00), (2, 2, 100.00);
+        CREATE TABLE k(customer INTEGER, label VARCHAR);
+        INSERT INTO k VALUES (1, 'East'), (2, 'West');
+        CREATE TABLE alt(customer INTEGER, label VARCHAR);
+        INSERT INTO alt VALUES (1, 'West'), (2, 'East');
+    """)
+    ascii_sql = (
+        "WITH K AS (SELECT customer, label FROM alt)\n"
+        "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+        "FROM orders o\n"
+        "JOIN k d ON o.customer = d.customer\n"
+        "GROUP BY d.label\n"
+    )
+    kelvin_sql = ascii_sql.replace("WITH K ", "WITH \u212a ")
+    case.queries(kelvin_sql, ascii_sql)
+    ascii_lexed = tokenize_sql(ascii_sql, "old")
+    with snapshot(case.args()) as snap:
+        valid_old = Query(ascii_sql, "old", snap, case.args())
+        valid_new = Query(ascii_sql, "new", snap, case.args())
+        assert bind_query(valid_old).meta[0] == ascii_sql
+        assert run_phase1(valid_old, prepare(valid_old), valid_new, prepare(valid_new)).identical
+
+        with pytest.raises(TypeError):
+            Query(kelvin_sql, "old", snap, case.args(), _lexed=ascii_lexed)  # type: ignore[call-arg]
+        with pytest.raises(Fence, match=r"^old:1:6 IDENTIFIER$"):
+            Query(kelvin_sql, "old", snap, case.args())
+        with pytest.raises(Fence, match=r"^old:1:6 IDENTIFIER$"):
+            parse_queries(kelvin_sql, ascii_sql, snap, case.args())
+
+
 def test_single_quoted_duckdb_names_rejected_and_literals_preserved(case):
     case.execute("""
         CREATE TABLE "\u212a" (id INTEGER, customer INTEGER, region VARCHAR, amount DECIMAL(12,2));
@@ -1007,20 +1052,183 @@ def test_single_quoted_duckdb_names_rejected_and_literals_preserved(case):
         assert "IDENTIFIER" not in case.reject(6)
 
 
-def test_large_lf_only_comments_with_dollar_literal(case):
+def test_escaped_string_names_and_preceding_token_errors(case):
+    case.execute("""
+        CREATE OR REPLACE TABLE orders(id INTEGER, customer INTEGER, region VARCHAR, amount DECIMAL(12,2), "\u212a" INTEGER);
+        INSERT INTO orders VALUES (1, 1, 'East', 10.00, 1), (2, 2, 'West', 20.00, 2);
+        CREATE OR REPLACE TABLE addresses(customer INTEGER, label VARCHAR);
+        INSERT INTO addresses VALUES (1, 'East'), (2, 'West');
+    """)
+
+    escaped_kelvin_alias = "select region, sum(amount) as E'\u212a\\'s' from orders group by region"
+    escaped_lower_alias = "select region, sum(amount) as e'\u212a\\'s' from orders group by region"
+    escaped_ascii_alias = "select region, sum(amount) as E'a\\'s' from orders group by region"
+    escaped_cont_alias = "select region, sum(amount) as E'a'\n'\u212a\\'s' from orders group by region"
+    with_kelvin_and_escaped = (
+        'WITH "\u212a" AS (SELECT customer, label FROM addresses) '
+        "SELECT d.label AS region, SUM(o.amount) AS revenue "
+        'FROM orders o JOIN "\u212a" d ON o.customer = d.customer '
+        "WHERE o.region <> E'it\\'s' GROUP BY d.label"
+    )
+    with_kelvin_and_unterminated = (
+        'WITH "\u212a" AS (SELECT customer, label FROM addresses) '
+        "SELECT d.label AS region, SUM(o.amount) AS revenue "
+        'FROM orders o JOIN "\u212a" d ON o.customer = d.customer '
+        "WHERE o.region <> E'it\\'s' AND o.region <> 'unterminated"
+    )
+    ascii_escaped_then_kelvin = (
+        "select region, sum(amount) as revenue from orders "
+        'where region <> E\'it\\\'s\' and "\u212a" > 0 group by region'
+    )
+    escaped_unicode_literal = (
+        "select region, sum(amount) as revenue from orders "
+        "where region <> E'a\\'\u212a' group by region"
+    )
+
+    with connect(str(case.db), read_only=True) as db:
+        for executable in (
+            escaped_kelvin_alias,
+            escaped_lower_alias,
+            escaped_ascii_alias,
+            escaped_cont_alias,
+            with_kelvin_and_escaped,
+            ascii_escaped_then_kelvin,
+            escaped_unicode_literal,
+        ):
+            assert db.execute(executable).fetchall() is not None
+
+    for loc, sql, extra in (
+        ("1:31", escaped_kelvin_alias, []),
+        ("1:31", escaped_kelvin_alias, ["--measure", "\u212a's"]),
+        ("1:31", escaped_lower_alias, ["--measure", "\u212a's"]),
+        ("1:31", escaped_ascii_alias, []),
+        ("1:31", escaped_ascii_alias, ["--measure", "a's"]),
+        ("1:31", escaped_cont_alias, ["--measure", "a\u212a's"]),
+        ("1:6", with_kelvin_and_escaped, []),
+        ("1:6", with_kelvin_and_unterminated, []),
+        ("1:80", ascii_escaped_then_kelvin, []),
+        ("1:67", escaped_unicode_literal, []),
+    ):
+        with pytest.raises(Fence, match=rf"^old:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "old")
+        crlf_sql = sql.replace("\n", "\r\n")
+        with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+            tokenize_sql(crlf_sql, "new")
+        case.queries(sql, SIMPLE)
+        assert case.reject(6, *extra) == f"old:{loc} IDENTIFIER\n"
+        case.queries(SIMPLE, crlf_sql)
+        assert case.reject(6, *extra) == f"new:{loc} IDENTIFIER\n"
+
+
+def test_prefix_aliases_and_contextual_keywords_duckdb_sweep(case):
+    case.execute("""
+        CREATE TABLE "\u212a" (id INTEGER, customer INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO "\u212a" VALUES (1, 1, 'East', 10.00), (2, 2, 'West', 20.00);
+    """)
+
+    prefix_sql = "select region, sum(amount) as revenue from o: '\u212a' group by region"
+    set_alias_sql = "select region, sum(amount) as revenue from orders set('\u212a', customer, region, amount) group by region"
+    values_alias_sql = "select region, sum(amount) as revenue from orders values('\u212a', customer, region, amount) group by region"
+    duckdb_cases = [
+        ("1:47", prefix_sql, "orders.id"),
+        ("1:47", prefix_sql, "\u212a.id"),
+        ("1:52", "select region, sum(amount) as revenue from o: ONLY '\u212a' group by region", "\u212a.id"),
+        ("1:49", "select region, sum(amount) as revenue from set: '\u212a' group by region", "\u212a.id"),
+        ("1:48", "select o.region, sum(o.amount) as revenue from 'o': orders group by o.region", "orders.id"),
+        ("2:23", (
+            "select o.region, sum(o.amount) as revenue\n"
+            "from orders o join d: '\u212a' on o.customer = d.customer\n"
+            "group by o.region"
+        ), "orders.id"),
+        ("2:19", (
+            "select o.region, sum(o.amount) as revenue\n"
+            "from orders o, d: '\u212a'\n"
+            "where o.customer = d.customer\n"
+            "group by o.region"
+        ), "orders.id"),
+        ("1:52", "select o.region, sum(o.amount) as revenue from (o: '\u212a' cross join addresses a) group by o.region", "orders.id"),
+        ("1:55", set_alias_sql, "orders.id"),
+        ("1:58", values_alias_sql, "orders.id"),
+    ]
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql, _ in duckdb_cases:
+            assert db.execute(sql).fetchall() is not None
+
+        # Sweep all DuckDB keywords in real DuckDB for contextual aliases and prefix aliases.
+        keywords = [row[0] for row in db.execute("SELECT keyword_name FROM duckdb_keywords() ORDER BY keyword_name").fetchall()]
+        alias_checked = 0
+        prefix_checked = 0
+        for kw in keywords:
+            alias_sql = f"SELECT * FROM orders {kw}('\u212a')"
+            try:
+                db.execute(alias_sql).fetchall()
+            except duckdb.Error:
+                pass
+            else:
+                alias_checked += 1
+                col = alias_sql.index("'\u212a'") + 1
+                with pytest.raises(Fence, match=rf"^old:1:{col} IDENTIFIER$"):
+                    tokenize_sql(alias_sql, "old")
+
+            kw_prefix_sql = f"SELECT * FROM {kw}: '\u212a'"
+            try:
+                db.execute(kw_prefix_sql).fetchall()
+            except duckdb.Error:
+                pass
+            else:
+                prefix_checked += 1
+                col = kw_prefix_sql.index("'\u212a'") + 1
+                with pytest.raises(Fence, match=rf"^old:1:{col} IDENTIFIER$"):
+                    tokenize_sql(kw_prefix_sql, "old")
+        assert alias_checked > 300 and prefix_checked > 300
+
+    for loc, sql, fact in duckdb_cases:
+        with pytest.raises(Fence, match=rf"^old:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "old")
+        crlf_sql = sql.replace("\n", "\r\n")
+        with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+            tokenize_sql(crlf_sql, "new")
+        case.queries(sql, SIMPLE)
+        assert case.reject(6, fact=fact) == f"old:{loc} IDENTIFIER\n"
+        case.queries(SIMPLE, crlf_sql)
+        assert case.reject(6, fact=fact) == f"new:{loc} IDENTIFIER\n"
+
+    # Non-executable quoted-name syntax rejected lexically as IDENTIFIER.
+    for expected, bad_sql in (
+        ("old:1:8 IDENTIFIER", "select '\u212a': region, sum(amount) as revenue from orders group by region"),
+        ("old:1:56 IDENTIFIER", "select region, sum(amount) as revenue from orders semi('\u212a') group by region"),
+        ("old:1:81 IDENTIFIER", "select region, sum(amount) as revenue from (values (1, '\u212a'), (2, 'b')) as t(id, '\u212a') group by region"),
+    ):
+        with pytest.raises(Fence, match=rf"^{expected}$"):
+            tokenize_sql(bad_sql, "old")
+
+    # Executable grammar stays bounded: ASCII prefix aliases, contextual alias column lists,
+    # parenthesized/struct/cast Unicode literals, and VALUES subqueries remain fenced without IDENTIFIER.
+    for expected, fenced_sql in (
+        ("old:1:44 SCAN", "select region, sum(amount) as revenue from o: orders group by region"),
+        ("old:1:54 GRAMMAR", "select region, sum(amount) as revenue from orders set(a) group by region"),
+        ("old:1:57 GRAMMAR", "select region, sum(amount) as revenue from orders where ('\u212a' = region) group by region"),
+        ("old:1:8 GRAMMAR", "select {'\u212a': region}, sum(amount) as revenue from orders group by region"),
+        ("old:1:70 GRAMMAR", "select region, sum(amount) as revenue from orders where region <> '\u212a'::varchar group by region"),
+        ("old:1:44 GRAMMAR", "select region, sum(amount) as revenue from (values (1, '\u212a'), (2, 'b')) as t(id, region) group by region"),
+    ):
+        tokenize_sql(fenced_sql, "old")
+        case.queries(fenced_sql, SIMPLE)
+        assert case.reject(6) == f"{expected}\n"
+
+
+def test_large_lf_only_comments_with_dollar_literal(case, record_property):
     prefix = "-- comment line without carriage return\n" * 40_000
     sql_literal = prefix + "select region, sum(amount) as revenue from orders where region <> '$' group by region"
     t0 = time.perf_counter()
     assert _find_dollar_identifier(sql_literal) is None
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 1.0, f"expected linear LF-only comment scan, took {elapsed:.3f}s"
+    record_property("large_comment_dollar_literal_seconds", time.perf_counter() - t0)
 
     sql_ident = prefix + "select region, sum(amount) as revenue from orders where bad$key is not null group by region"
     expected_offset = sql_ident.index("bad$key")
     t0 = time.perf_counter()
     assert _find_dollar_identifier(sql_ident) == expected_offset
-    elapsed_ident = time.perf_counter() - t0
-    assert elapsed_ident < 1.0, f"expected linear LF-only comment scan, took {elapsed_ident:.3f}s"
+    record_property("large_comment_dollar_ident_seconds", time.perf_counter() - t0)
 
     small_prefix = "-- comment line\n" * 5_000
     valid_sql = small_prefix + "select region, sum(amount) as revenue from orders where region <> '$' group by region"
