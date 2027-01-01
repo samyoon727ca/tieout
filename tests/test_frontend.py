@@ -1,3 +1,4 @@
+import time
 from decimal import Decimal
 
 import duckdb
@@ -5,7 +6,13 @@ import pytest
 import sqlglot
 from conftest import SIMPLE
 
-from tieout.core.frontend import Column, Query, parse_queries, tokenize_sql
+from tieout.core.frontend import (
+    Column,
+    Query,
+    _find_dollar_identifier,
+    parse_queries,
+    tokenize_sql,
+)
 from tieout.core.snapshot import Fence, connect, fold_ascii, snapshot
 
 AREA = "select o.region as area, sum(o.amount) as revenue from orders o group by area"
@@ -61,7 +68,8 @@ def test_v14_tail(case, suffix):
 
 @pytest.mark.parametrize("expected,query", [
     *(("1:44 SCAN", SIMPLE.replace("orders", src)) for src in ("read_parquet('https://example.invalid/data.parquet')", "other.main.orders")),
-    *(("1:44 GRAMMAR", SIMPLE.replace("orders", src)) for src in ("'/tmp/other.parquet'", "(select * from orders)", "join")),
+    ("1:44 IDENTIFIER", SIMPLE.replace("orders", "'/tmp/other.parquet'")),
+    *(("1:44 GRAMMAR", SIMPLE.replace("orders", src)) for src in ("(select * from orders)", "join")),
     ("1:51 GRAMMAR", SIMPLE.replace("orders", "orders using sample 2")),
     *(("1:8 GRAMMAR", SIMPLE.replace("select", prefix)) for prefix in ("SELECT DISTINCT", "select distinct on (region)")),
     *(("1:57 GRAMMAR", SIMPLE.replace("group by", f"where {expr} group by")) for expr in ("TRUE = TRUE", "NULL IS NULL")),
@@ -664,11 +672,15 @@ def test_non_ascii_cli_fact_contract_and_precedence(case):
     table_cases = (
         ("\u212a.id", '"\u212a"'),
         ("\u212a.id", "\u212a"),
+        ("\u212a.id", "'\u212a'"),
         ("\u0130.id", '"\u0130"'),
         ("\u0130.id", "\u0130"),
+        ("\u0130.id", "'\u0130'"),
         ("\u017f.id", '"\u017f"'),
         ("\u017f.id", "\u017f"),
+        ("\u017f.id", "'\u017f'"),
         ("bad table.id", '"bad table"'),
+        ("bad table.id", "'bad table'"),
     )
     with connect(str(case.db), read_only=True) as db:
         for _, tok in table_cases:
@@ -852,3 +864,246 @@ def test_unicode_cte_vs_base_table_offsetting_swap_rejected(case, threads, cte_n
 
     case.queries(base_k_sql, cte_sql)
     assert case.reject(6, "--threads", str(threads)) == f"old:1:{column} IDENTIFIER\n"
+
+
+def test_single_quoted_duckdb_names_rejected_and_literals_preserved(case):
+    case.execute("""
+        CREATE TABLE "\u212a" (id INTEGER, customer INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO "\u212a" VALUES (1, 1, 'East', 10.00), (2, 2, 'West', 20.00);
+        CREATE TABLE "bad table" (id INTEGER, customer INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO "bad table" VALUES (1, 1, 'East', 10.00), (2, 2, 'West', 20.00);
+    """)
+
+    # Queries accepted by real DuckDB where single-quoted / string-quoted tokens act as names.
+    duckdb_name_cases = [
+        # CTE positions
+        ("1:6", (
+            "WITH '\u212a' AS (SELECT customer, label FROM addresses)\n"
+            "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+            'FROM orders o JOIN "\u212a" d ON o.customer = d.customer\n'
+            "GROUP BY d.label"
+        ), {}),
+        ("1:6", (
+            "WITH 'k' AS (SELECT customer, label FROM addresses)\n"
+            "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+            "FROM orders o JOIN k d ON o.customer = d.customer\n"
+            "GROUP BY d.label"
+        ), {}),
+        ("2:3", (
+            "WITH a AS (SELECT customer, label FROM addresses),\n"
+            "  '\u212a' AS (SELECT customer, label FROM addresses)\n"
+            "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+            'FROM orders o JOIN "\u212a" d ON o.customer = d.customer\n'
+            "GROUP BY d.label"
+        ), {}),
+        ("1:8", (
+            "WITH d('\u212a', label) AS (SELECT customer, label FROM addresses)\n"
+            "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+            'FROM orders o JOIN d ON o.customer = d."\u212a"\n'
+            "GROUP BY d.label"
+        ), {}),
+        ("1:6", (
+            "WITH $$k$$ AS (SELECT customer, label FROM addresses)\n"
+            "SELECT d.label AS region, SUM(o.amount) AS revenue\n"
+            "FROM orders o JOIN k d ON o.customer = d.customer\n"
+            "GROUP BY d.label"
+        ), {}),
+        # Alias positions
+        ("1:18", "SELECT region AS '\u212a', SUM(amount) AS revenue FROM orders GROUP BY region", {"by": "\u212a"}),
+        ("1:18", "SELECT region AS 'region', SUM(amount) AS revenue FROM orders GROUP BY region", {}),
+        ("1:18", "SELECT region AS 'bad col', SUM(amount) AS revenue FROM orders GROUP BY region", {"by": "bad col"}),
+        ("1:31", "SELECT region, SUM(amount) AS '\u212a' FROM orders GROUP BY region", {"measure": "\u212a"}),
+        ("1:54", "SELECT region, SUM(amount) AS revenue FROM orders AS '\u212a' GROUP BY region", {}),
+        ("2:29", (
+            "WITH dim AS (\n"
+            "  SELECT customer, label AS '\u212a' FROM addresses\n"
+            ")\n"
+            'SELECT d."\u212a" AS region, SUM(o.amount) AS revenue\n'
+            "FROM orders o JOIN dim d ON o.customer = d.customer\n"
+            'GROUP BY d."\u212a"'
+        ), {}),
+        ("1:89", (
+            "SELECT o.r AS region, SUM(o.a) AS revenue "
+            "FROM (SELECT region, amount FROM orders) AS o('r', 'a') GROUP BY o.r"
+        ), {}),
+        # Physical table positions, including matching invalid --fact arguments
+        ("1:44", "SELECT region, SUM(amount) AS revenue FROM '\u212a' GROUP BY region", {"fact": "\u212a.id"}),
+        ("1:44", "SELECT region, SUM(amount) AS revenue FROM 'bad table' GROUP BY region", {"fact": "bad table.id"}),
+        ("1:44", "SELECT region, SUM(amount) AS revenue FROM 'orders' GROUP BY region", {}),
+        ("1:44", "SELECT region, SUM(amount) AS revenue FROM $$orders$$ GROUP BY region", {}),
+        ("1:44", "SELECT region, SUM(amount) AS revenue FROM E'orders' GROUP BY region", {}),
+        ("2:20", (
+            "SELECT o.region, SUM(o.amount) AS revenue\n"
+            "FROM orders o JOIN '\u212a' d ON o.customer = d.customer\n"
+            "GROUP BY o.region"
+        ), {}),
+        ("2:31", (
+            "SELECT o.region, SUM(o.amount) AS revenue\n"
+            "FROM orders o LEFT OUTER JOIN '\u212a' d ON o.customer = d.customer\n"
+            "GROUP BY o.region"
+        ), {}),
+        ("2:16", (
+            "SELECT o.region, SUM(o.amount) AS revenue\n"
+            "FROM orders o, '\u212a' d\n"
+            "WHERE o.customer = d.customer\n"
+            "GROUP BY o.region"
+        ), {}),
+        ("1:49", "SELECT region, SUM(amount) AS revenue FROM ONLY '\u212a' GROUP BY region", {"fact": "\u212a.id"}),
+        ("1:81", (
+            "SELECT o.region, SUM(o.amount) AS revenue "
+            "FROM orders o JOIN addresses a USING ('customer') GROUP BY o.region"
+        ), {}),
+    ]
+
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql, _ in duckdb_name_cases:
+            assert db.execute(sql).fetchall() is not None
+
+    for loc, sql, opts in duckdb_name_cases:
+        extra: list[str] = []
+        if "by" in opts:
+            extra.extend(["--by", opts["by"]])
+        if "measure" in opts:
+            extra.extend(["--measure", opts["measure"]])
+        fact = opts.get("fact", "orders.id")
+
+        with pytest.raises(Fence, match=rf"^old:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "old")
+        crlf_sql = sql.replace("\n", "\r\n")
+        with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+            tokenize_sql(crlf_sql, "new")
+
+        case.queries(sql, SIMPLE)
+        assert case.reject(6, *extra, fact=fact) == f"old:{loc} IDENTIFIER\n"
+        case.queries(SIMPLE, crlf_sql)
+        assert case.reject(6, *extra, fact=fact) == f"new:{loc} IDENTIFIER\n"
+
+    # Subquery single-quoted table name inside WHERE / EXISTS / ARRAY also fails with IDENTIFIER.
+    for expected, bad_sql in (
+        ("old:1:79 IDENTIFIER", "SELECT region, SUM(amount) AS revenue FROM orders WHERE id IN (SELECT id FROM '\u212a') GROUP BY region"),
+        ("old:1:79 IDENTIFIER", "SELECT region, SUM(amount) AS revenue FROM orders WHERE EXISTS (SELECT 1 FROM '\u212a') GROUP BY region"),
+        ("old:1:29 IDENTIFIER", "SELECT ARRAY(SELECT id FROM '\u212a')"),
+    ):
+        with pytest.raises(Fence, match=rf"^{expected}$"):
+            tokenize_sql(bad_sql, "old")
+
+    # Positive controls: Unicode and keyword-valued string literals remain valid string literals.
+    literal_sql = (
+        "SELECT region, SUM(amount) AS revenue FROM orders "
+        "WHERE region <> '\u212a' AND region <> 'from' AND region <> 'as' "
+        "AND region <> 'with' AND region <> 'join' GROUP BY region"
+    )
+    case.queries(literal_sql, literal_sql)
+    run = case.cli()
+    assert run.returncode == 0 and not run.stderr
+    for non_name_sql in (
+        "SELECT TRIM(BOTH ' ' FROM '\u212a') AS region, SUM(amount) AS revenue FROM orders GROUP BY region",
+        "SELECT TRIM(FROM ' \u212a ') AS region, SUM(amount) AS revenue FROM orders GROUP BY region",
+        "SELECT EXTRACT(YEAR FROM '2024-01-01') FROM orders",
+        "SELECT '\u212a' AS region, SUM(amount) AS revenue FROM orders GROUP BY region",
+    ):
+        tokenize_sql(non_name_sql, "old")
+        case.queries(non_name_sql, SIMPLE)
+        assert "IDENTIFIER" not in case.reject(6)
+
+
+def test_large_lf_only_comments_with_dollar_literal(case):
+    prefix = "-- comment line without carriage return\n" * 40_000
+    sql_literal = prefix + "select region, sum(amount) as revenue from orders where region <> '$' group by region"
+    t0 = time.perf_counter()
+    assert _find_dollar_identifier(sql_literal) is None
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"expected linear LF-only comment scan, took {elapsed:.3f}s"
+
+    sql_ident = prefix + "select region, sum(amount) as revenue from orders where bad$key is not null group by region"
+    expected_offset = sql_ident.index("bad$key")
+    t0 = time.perf_counter()
+    assert _find_dollar_identifier(sql_ident) == expected_offset
+    elapsed_ident = time.perf_counter() - t0
+    assert elapsed_ident < 1.0, f"expected linear LF-only comment scan, took {elapsed_ident:.3f}s"
+
+    small_prefix = "-- comment line\n" * 5_000
+    valid_sql = small_prefix + "select region, sum(amount) as revenue from orders where region <> '$' group by region"
+    with snapshot(case.args()) as snap:
+        query = Query(valid_sql, "old", snap, case.args())
+        assert query.predicates[0].test == "<> '$'"
+        assert snap.db.execute(query.sql).fetchall()
+    case.queries(valid_sql, valid_sql)
+    run = case.cli()
+    assert run.returncode == 0 and not run.stderr
+
+    bad_sql = small_prefix + "select region, sum(amount) as revenue from orders where bad$key is not null group by region"
+    case.queries(bad_sql, SIMPLE)
+    assert case.reject(6) == "old:5001:57 IDENTIFIER\n"
+
+
+def test_unicode_comments_inside_multiword_keywords(case):
+    case.execute("update addresses set label = 'E' where priority = 1")
+    simple_variants = [
+        "select region, sum(amount) as revenue from orders group /* \u212a */ by region",
+        "select region, sum(amount) as revenue from orders group/* \u212a */by region",
+        "select region, sum(amount) as revenue from orders group -- \u212a\n by region",
+        "select region, sum(amount) as revenue from orders group -- \u212a\r\n by region",
+        "select region, sum(amount) as revenue from orders group /* a /* \u212a */ b */ by region",
+    ]
+    with connect(str(case.db), read_only=True) as db:
+        for sql in simple_variants:
+            assert db.execute(sql).fetchall()
+    for sql in simple_variants:
+        case.queries(sql, sql)
+        run = case.cli()
+        assert run.returncode == 0 and not run.stderr
+
+    full_sql = (
+        "WITH latest AS (\r\n"
+        "  SELECT * FROM addresses AS a\r\n"
+        "  WHERE a.priority > 0\r\n"
+        "  QUALIFY ROW_NUMBER() OVER (\r\n"
+        "    PARTITION /* \u212a */ BY a.customer\r\n"
+        "    ORDER /* \u0130 */ BY a.updated DESC NULLS /* \u017f */ FIRST, a.priority\r\n"
+        "  ) = 1\r\n"
+        ")\r\n"
+        "SELECT d.label AS region, SUM(o.quantity * d.price) AS revenue\r\n"
+        "FROM orders o\r\n"
+        "LEFT /* \u212a */ OUTER /* \u0130 */ JOIN latest AS d ON o.customer = d.customer\r\n"
+        "WHERE o.id IS /* \u017f */ NOT /* \u212a */ NULL\r\n"
+        "GROUP /* \u212a */ BY d.label;\r\n"
+    )
+    with snapshot(case.args()) as snap:
+        assert snap.db.execute(full_sql).fetchall()
+        query = Query(full_sql, "old", snap, case.args())
+        assert isinstance(query.tree, sqlglot.exp.Select)
+        for s in query.sources:
+            for offset, line, column in ((s.start, s.line, s.column), (s.end, s.end_line, s.end_column)):
+                assert (line, column) == (full_sql[:offset].count("\n") + 1, len(full_sql[:offset].split("\n")[-1]) + 1)
+            assert full_sql[s.start:s.end].strip() == full_sql[s.start:s.end] != ""
+
+        def slices(kind):
+            return [full_sql[s.start:s.end] for s in query.sources if s.kind == kind]
+
+        assert slices("order") == ["ORDER /* \u0130 */ BY a.updated DESC NULLS /* \u017f */ FIRST, a.priority"]
+        assert slices("qualify") == [full_sql[full_sql.index("QUALIFY"):full_sql.index("= 1") + 3]]
+        assert slices("join") == ["LEFT /* \u212a */ OUTER /* \u0130 */ JOIN latest AS d ON o.customer = d.customer"]
+        assert slices("predicate") == ["a.priority > 0", "o.id IS /* \u017f */ NOT /* \u212a */ NULL"]
+        expected_sources = [(*s[1:], full_sql[s.start:s.end]) for s in query.sources]
+
+    case.queries(full_sql, full_sql)
+    run = case.cli(out=case.out)
+    assert run.returncode == 0 and not run.stderr
+    assert run.stdout.startswith("Phase 1 summary: identical\nCheck A: passed\n")
+    assert "Check B: passed\nCheck C: passed\n" in run.stdout
+    with connect(str(case.out), read_only=True) as db:
+        assert db.execute(
+            "SELECT * EXCLUDE (side, source_id) FROM sources WHERE side='old' ORDER BY source_id"
+        ).fetchall() == expected_sources
+
+    # Also verify changed-fact diff and `tieout show` inspect the original multiword-comment spans cleanly.
+    diff_out = case.root / "multiword_diff.duckdb"
+    alt_sql = full_sql.replace("a.priority\r\n", "a.priority DESC\r\n")
+    case.queries(full_sql, alt_sql)
+    diff = case.cli(out=diff_out)
+    assert diff.returncode == 1 and not diff.stderr
+    assert "Check A: passed\n" in diff.stdout and "Check B: passed\nCheck C: passed\n" in diff.stdout
+    shown = case.show(10, review=diff_out)
+    assert shown.returncode == 0 and not shown.stderr
+    assert "ORDER /* \u0130 */ BY a.updated DESC NULLS /* \u017f */ FIRST, a.priority" in shown.stdout
