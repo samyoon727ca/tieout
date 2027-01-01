@@ -14,10 +14,15 @@ ID = rf'(?:{NAME}|"{NAME}")'
 DECIMAL = r"DECIMAL\((\d+),(\d+)\)"
 _PLAIN_NAME = re.compile(NAME)
 _QUOTED_NAME = re.compile(rf'"{NAME}"')
-_DOLLAR_NAME = re.compile(rb"[A-Za-z_0-9\x80-\xff]+\$")
 _SAFE_TOKEN = re.compile(r"[ \t\n\r\f\x21-\x7e]+")
 _GAP_PART = re.compile(r"[ \t\n\r\f]+|--[^\r\n]*|/\*")
 _BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
+_DIGITS = r"[0-9]++(?:_[0-9]++)*+"
+_DOLLAR_DELIM = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9\x80-\U0010ffff]*+)?\$")
+_DOLLAR_PARAM = re.compile(rf"\${_DIGITS}")
+_NUMBER_TOKEN = re.compile(rf"(?:{_DIGITS}(?:\.(?!\.)(?:{_DIGITS})?)?|\.{_DIGITS})(?:[Ee][+-]?{_DIGITS})?")
+_IDENT_TOKEN = re.compile(r"[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9$\x80-\U0010ffff]*+")
+_ESCAPE_CONT = re.compile(r"[ \t\f]*+(?:--[^\r\n]*+)?[\r\n](?:[ \t\r\n\f]++|--[^\r\n]*+)*+'")
 
 class Source(NamedTuple):
     side: str
@@ -102,25 +107,97 @@ def _validate_gap(sql: str, side: str, start: int, end: int) -> None:
                 raise Fence(f"{side}:{line}:{col} PARSE")
 
 
+def _find_dollar_identifier(sql: str) -> int | None:
+    """Return the first unquoted DuckDB identifier offset containing '$' without invoking DuckDB."""
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            cr = sql.find("\r", i + 2)
+            if nl == -1 and cr == -1:
+                return None
+            i = (cr if nl == -1 else nl if cr == -1 else min(nl, cr)) + 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            for delimiter in _BLOCK_COMMENT_DELIMITER.finditer(sql, i + 2):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if depth == 0:
+                    i = delimiter.end()
+                    break
+            else:
+                return None
+        elif ch in ("'", '"'):
+            i += 1
+            while True:
+                quote = sql.find(ch, i)
+                if quote == -1:
+                    return None
+                i = quote + 1
+                if i < n and sql[i] == ch:
+                    i += 1
+                else:
+                    break
+        elif ch in ("E", "e") and i + 1 < n and sql[i + 1] == "'":
+            i += 2
+            while True:
+                while i < n:
+                    c = sql[i]
+                    if c == "\\":
+                        if i + 1 >= n:
+                            return None
+                        i += 2
+                    elif c == "'":
+                        i += 1
+                        if i < n and sql[i] == "'":
+                            i += 1
+                        else:
+                            break
+                    else:
+                        i += 1
+                else:
+                    return None
+                if (cont := _ESCAPE_CONT.match(sql, i)) is None:
+                    break
+                i = cont.end()
+        elif ch == "$":
+            if delim := _DOLLAR_DELIM.match(sql, i):
+                close = sql.find(delim[0], delim.end())
+                if close == -1:
+                    return None
+                i = close + len(delim[0])
+            elif param := _DOLLAR_PARAM.match(sql, i):
+                i = param.end()
+            else:
+                i += 1
+        elif ("0" <= ch <= "9" or ch == ".") and (num := _NUMBER_TOKEN.match(sql, i)):
+            i = num.end()
+        elif ident := _IDENT_TOKEN.match(sql, i):
+            if "$" in ident[0]:
+                return i
+            i = ident.end()
+        else:
+            i += 1
+    return None
+
+
 def tokenize_sql(sql: str, side: str) -> LexedSQL:
     # SQLGlot can split a DuckDB identifier at '$' or mistake '$$' for a string.
-    # DuckDB's lexer skips comments and returns token starts in UTF-8 bytes.
-    if "$" in sql:
-        encoded = sql.encode()
-        for offset, kind in duckdb.tokenize(sql):
-            if kind == duckdb.token_type.identifier and _DOLLAR_NAME.match(encoded, offset):
-                raise _identifier_error(sql, side, len(encoded[:offset].decode()))
+    # Scan for dollar-containing unquoted identifiers independently of DuckDB
+    # so user SQL never reaches DuckDB before allowlisting (CHARTER.md §3.2).
+    dollar_start = _find_dollar_identifier(sql) if "$" in sql else None
+    source = sql if dollar_start is None else sql[:dollar_start]
 
     dialect = sqlglot.Dialect.get_or_raise("duckdb")
     tokenizer = dialect.tokenizer(use_rs_tokenizer=False)
     text, starts, ends = "", {0: 0}, {0: 0}
     try:
-        tokens = tokenizer.tokenize(sql)
+        tokens = tokenizer.tokenize(source)
         end = 0
         for token in tokens:
-            _validate_gap(sql, side, end, token.start)
+            _validate_gap(source, side, end, token.start)
             token_end = token.end + 1
-            raw = sql[token.start:token_end]
+            raw = source[token.start:token_end]
             if token.token_type == sqlglot.TokenType.STRING and len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
                 norm = " ".join(raw.split())
             else:
@@ -131,17 +208,19 @@ def tokenize_sql(sql: str, side: str) -> LexedSQL:
                 else:
                     ok = raw.isascii() and _SAFE_TOKEN.fullmatch(raw) is not None
                 if not ok:
-                    raise _identifier_error(sql, side, token.start)
+                    raise _identifier_error(source, side, token.start)
                 norm = " ".join(fold_ascii(raw).split())
             starts[len(text)] = token.start
             text += norm + " "
             ends[len(text)] = token_end
             end = max(end, token_end)
-        _validate_gap(sql, side, end, len(sql))
+        _validate_gap(source, side, end, len(source))
+        if dollar_start is not None:
+            raise _identifier_error(sql, side, dollar_start)
         starts[len(text)] = len(sql)
     except sqlglot.errors.SqlglotError as error:
         details = error.errors if isinstance(error, sqlglot.ParseError) else []
-        line, col = source_location(sql, len(details[0]["start_context"]) if details else tokenizer._start)
+        line, col = source_location(source, len(details[0]["start_context"]) if details else tokenizer._start)
         raise Fence(f"{side}:{line}:{col} PARSE") from error
     return LexedSQL(tokens, text, starts, ends, tokenizer._start)
 

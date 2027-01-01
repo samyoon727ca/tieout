@@ -5,7 +5,7 @@ import pytest
 import sqlglot
 from conftest import SIMPLE
 
-from tieout.core.frontend import Column, Query, parse_queries
+from tieout.core.frontend import Column, Query, parse_queries, tokenize_sql
 from tieout.core.snapshot import Fence, connect, fold_ascii, snapshot
 
 AREA = "select o.region as area, sum(o.amount) as revenue from orders o group by area"
@@ -368,6 +368,74 @@ def test_dollars_in_literals_and_comments(case):
     case.queries(sql, sql)
     run = case.cli()
     assert run.returncode == 0 and not run.stderr
+
+    # Multi-dollar unquoted identifiers and unsupported dollar SQL fail with exit 6 and no artifact.
+    for expected, bad_sql in (
+        ("old:1:57 IDENTIFIER", SIMPLE.replace("group by", "where a$b$c is not null group by")),
+        ("old:1:57 IDENTIFIER", SIMPLE.replace("group by", "where a$$b$$ is not null group by")),
+        ("old:1:8 GRAMMAR", "SELECT '$'; SELECT 1"),
+    ):
+        case.queries(bad_sql, SIMPLE)
+        assert case.reject(6) == f"{expected}\n"
+
+
+def test_tokenize_sql_independent_of_duckdb(case, monkeypatch):
+    def forbid_duckdb_tokenize(_sql):
+        raise AssertionError("duckdb.tokenize must not be called before allowlisting")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(duckdb, "tokenize", forbid_duckdb_tokenize)
+
+        for valid_lex in (
+            "SELECT '$'; SELECT 1",
+            "SELECT 'it''s bad$key' FROM orders",
+            "SELECT $$bad$key$$ FROM orders",
+            "SELECT $tag$bad$key$tag$ FROM orders",
+            "-- bad$key\r\nSELECT 1",
+            "-- bad$key\x0cbad$key",
+            "/* outer /* bad$key */ \u212a$$ */ SELECT 1",
+            "SELECT 1_000$a, 1.5e+2$a, $1$a FROM orders",
+        ):
+            tokenize_sql(valid_lex, "old")
+
+        for expected, bad_sql in (
+            ("old:1:8 IDENTIFIER", "SELECT bad$key FROM orders"),
+            ("old:1:8 IDENTIFIER", "SELECT \u212a$$ FROM orders"),
+            ("old:1:8 IDENTIFIER", "SELECT a$b$c FROM orders"),
+            ("old:1:8 IDENTIFIER", "SELECT a$$b$$ FROM orders"),
+            ("old:1:8 IDENTIFIER", "SELECT a$tag$b$tag$ FROM orders"),
+            ("old:1:9 IDENTIFIER", "SELECT 0x10$a FROM orders"),
+            ("old:1:9 IDENTIFIER", "SELECT 1e$a FROM orders"),
+            ("old:1:10 IDENTIFIER", "SELECT $1_a$b FROM orders"),
+            ("old:1:9 IDENTIFIER", "SELECT 1__0$a FROM orders"),
+            ("old:1:11 IDENTIFIER", "SELECT 1_0_$a FROM orders"),
+            ("old:1:13 IDENTIFIER", "SELECT 'a\\' bad$key FROM orders"),
+            ("old:1:8 IDENTIFIER", 'SELECT "a""bad$key" FROM orders'),
+            ("old:1:17 IDENTIFIER", "SELECT E'it\\\\', bad$key FROM orders"),
+            ("old:1:12 IDENTIFIER", "-- bad$key\rbad$key"),
+            ("old:2:1 IDENTIFIER", "-- bad$key\r\nbad$key"),
+            ("old:1:21 PARSE", "SELECT E'it\\'bad$key' FROM orders"),
+            ("old:2:12 PARSE", "SELECT E'a'\n'b\\'bad$key' FROM orders"),
+            ("old:1:8 PARSE", "SELECT /* unterminated bad$key"),
+            ("old:1:8 PARSE", "SELECT 'unterminated bad$key"),
+            ("old:1:8 PARSE", "SELECT $1_0$a FROM orders"),
+            ("old:1:8 PARSE", "SELECT $$bad$key FROM orders"),
+            ("old:1:8 PARSE", "SELECT $tag$bad$key FROM orders"),
+            ("old:1:8 IDENTIFIER", "SELECT $$\u212a$$ FROM orders"),
+            # Earlier lexical errors take precedence in source order over a later dollar identifier.
+            ("old:1:8 IDENTIFIER", "SELECT \u212a, bad$key FROM orders"),
+            ("old:1:8 IDENTIFIER", "SELECT \u212a, \u212a$$ FROM orders"),
+            ("old:1:8 IDENTIFIER", 'SELECT "bad col", bad$key FROM orders'),
+            ("old:1:8 PARSE", "SELECT /*/* x */*/ bad$key FROM orders"),
+            ("old:1:8 PARSE", "SELECT /*/* */ bad$key FROM orders"),
+        ):
+            with pytest.raises(Fence, match=rf"^{expected}$"):
+                tokenize_sql(bad_sql, "old")
+
+    with snapshot(case.args()) as snap, monkeypatch.context() as mp:
+        mp.setattr(duckdb, "tokenize", forbid_duckdb_tokenize)
+        with pytest.raises(Fence, match=r"^old:1:8 GRAMMAR$"):
+            Query("SELECT '$'; SELECT 1", "old", snap, case.args())
 
 
 @pytest.mark.parametrize("char", (*UNICODE_TOKEN_GAPS, "\u00a0", "\u2000", "\u3000", "\x0b", "\x1f"))
