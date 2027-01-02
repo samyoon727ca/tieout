@@ -1634,3 +1634,139 @@ def test_star_modifiers_exclude_rename_replace_identifiers_and_grammar_fence(cas
         case.queries(sql, SIMPLE)
         assert case.reject(6) == "old:1:21 PROJECTION\n"
 
+
+def test_prefix_alias_star_modifiers_and_contract_precedence(case):
+    case.execute("""
+        CREATE TABLE alt(id INTEGER, "\u212a" INTEGER, a INTEGER, b INTEGER, s VARCHAR);
+        INSERT INTO alt VALUES (1, 2, 3, 4, 'East');
+    """)
+
+    def wrap(cte_select: str) -> str:
+        return f"WITH d AS ({cte_select}) select region, sum(amount) as revenue from orders group by region"
+
+    ident_cases = [
+        # Exact reviewer reproductions for prefix-aliased star EXCLUDE and RENAME
+        ("1:33", wrap("SELECT x: * EXCLUDE ('\u212a') FROM alt")),
+        ("1:32", wrap("SELECT x: * EXCLUDE '\u212a' FROM alt")),
+        ("1:32", wrap("SELECT x: * RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:31", wrap("SELECT x: * RENAME '\u212a' AS unused FROM alt")),
+        # Chained modifiers, qualified/ASCII/E-string/dollar-quoted names, comments, DISTINCT ON
+        ("1:44", wrap("SELECT x: * EXCLUDE (a) RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:41", wrap("SELECT x: * EXCLUDE a RENAME '\u212a' AS unused FROM alt")),
+        ("1:51", wrap("SELECT x: * REPLACE ('\u212a' AS s) RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:48", wrap("SELECT x: * REPLACE '\u212a' AS s RENAME '\u212a' AS unused FROM alt")),
+        ("1:61", wrap("SELECT x: * EXCLUDE a REPLACE ('\u212a' AS s) RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:37", wrap("SELECT x: * EXCLUDE (alt.'\u212a') FROM alt")),
+        ("1:36", wrap("SELECT x: * RENAME (alt.'\u212a' AS unused) FROM alt")),
+        ("1:33", wrap("SELECT x: * EXCLUDE ('a') FROM alt")),
+        ("1:32", wrap("SELECT x: * RENAME ('a' AS unused) FROM alt")),
+        ("1:33", wrap("SELECT x: * EXCLUDE (E'a') FROM alt")),
+        ("1:32", wrap("SELECT x: * RENAME ($$a$$ AS unused) FROM alt")),
+        ("1:35", wrap('SELECT "x": * EXCLUDE (\'\u212a\') FROM alt')),
+        ("1:32", wrap("SELECT x:* EXCLUDE ('\u212a') FROM alt")),
+        ("1:31", wrap("SELECT x:* RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:50", wrap("SELECT x /* \u212a */ : /* \u0130 */ * EXCLUDE ('\u212a') FROM alt")),
+        ("1:50", wrap("SELECT DISTINCT ON (id) x: * EXCLUDE ('\u212a') FROM alt")),
+        ("1:49", wrap("SELECT DISTINCT ON (id) x: * RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:55", wrap("SELECT * REPLACE ('\u212a' AS s), y: * EXCLUDE ('\u212a') FROM alt")),
+        ("1:54", wrap("SELECT * REPLACE ('\u212a' AS s), y: * RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:39", wrap("SELECT replace: * EXCLUDE ('\u212a') FROM alt")),
+        ("1:37", wrap("SELECT rename: * RENAME ('\u212a' AS unused) FROM alt")),
+        # Multiline CRLF coordinates
+        (
+            "3:14",
+            (
+                "WITH d AS (\r\n"
+                "  SELECT x:\r\n"
+                "  * EXCLUDE ('\u212a') FROM alt\r\n"
+                ")\r\n"
+                "select region, sum(amount) as revenue from orders group by region"
+            ),
+        ),
+        (
+            "3:13",
+            (
+                "WITH d AS (\r\n"
+                "  SELECT x:\r\n"
+                "  * RENAME ('\u212a' AS unused) FROM alt\r\n"
+                ")\r\n"
+                "select region, sum(amount) as revenue from orders group by region"
+            ),
+        ),
+    ]
+
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql in ident_cases:
+            assert db.execute(sql).fetchall() is not None
+
+        # Sweep DuckDB keywords as projection prefix aliases before star modifiers.
+        keywords = [
+            row[0] for row in db.execute("SELECT keyword_name FROM duckdb_keywords() ORDER BY keyword_name").fetchall()
+        ]
+        excl_checked = 0
+        rename_checked = 0
+        for kw in keywords:
+            excl_sql = f"SELECT {kw}: * EXCLUDE ('\u212a') FROM alt"
+            try:
+                db.execute(excl_sql).fetchall()
+            except duckdb.Error:
+                pass
+            else:
+                excl_checked += 1
+                col = excl_sql.index("'\u212a'") + 1
+                with pytest.raises(Fence, match=rf"^old:1:{col} IDENTIFIER$"):
+                    tokenize_sql(excl_sql, "old")
+
+                ren_sql = f"SELECT {kw}: * RENAME ('\u212a' AS unused) FROM alt"
+                assert db.execute(ren_sql).fetchall() is not None
+                rename_checked += 1
+                ren_col = ren_sql.index("'\u212a'") + 1
+                with pytest.raises(Fence, match=rf"^old:1:{ren_col} IDENTIFIER$"):
+                    tokenize_sql(ren_sql, "old")
+
+                pos_sql = f"SELECT {kw}: * REPLACE ('\u212a' AS s) FROM alt"
+                assert db.execute(pos_sql).fetchall() is not None
+                tokenize_sql(pos_sql, "old")
+        assert excl_checked > 300 and rename_checked == excl_checked
+
+    for loc, sql in ident_cases:
+        with pytest.raises(Fence, match=rf"^old:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "old")
+        crlf_sql = sql.replace("\n", "\r\n") if "\r\n" not in sql else sql
+        with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+            tokenize_sql(crlf_sql, "new")
+
+    # Installed-CLI regressions for both forms, both sides, invalid --fact precedence, and absent --out artifact.
+    cli_subset = [
+        ident_cases[0],   # SELECT x: * EXCLUDE ('K')
+        ident_cases[1],   # SELECT x: * EXCLUDE 'K'
+        ident_cases[2],   # SELECT x: * RENAME ('K' AS unused)
+        ident_cases[3],   # SELECT x: * RENAME 'K' AS unused
+        ident_cases[6],   # SELECT x: * REPLACE ('K' AS s) RENAME ('K' AS unused)
+        ident_cases[25],  # CRLF EXCLUDE
+        ident_cases[26],  # CRLF RENAME
+    ]
+    for loc, sql in cli_subset:
+        for fact_arg in ("orders.id", "orders.\u212a", "\u212a.id", "orders.bad col"):
+            case.queries(sql, SIMPLE)
+            assert case.reject(6, fact=fact_arg) == f"old:{loc} IDENTIFIER\n"
+            case.queries(SIMPLE, sql)
+            assert case.reject(6, fact=fact_arg) == f"new:{loc} IDENTIFIER\n"
+
+    # Positive / non-IDENTIFIER controls: valid ASCII star modifiers and Unicode literals in REPLACE or
+    # subsequent projections remain fenced by Query (COLUMN, never IDENTIFIER) with no artifact emitted.
+    fenced_cases = (
+        wrap("SELECT x: * EXCLUDE (a) FROM alt"),
+        wrap("SELECT x: * RENAME (a AS unused) FROM alt"),
+        wrap("SELECT x: * REPLACE ('\u212a' AS s) FROM alt"),
+        wrap("SELECT x: * EXCLUDE (a) REPLACE ('\u212a' AS s) FROM alt"),
+        wrap("SELECT x: * EXCLUDE (a), '\u212a' AS y FROM alt"),
+        wrap("SELECT x: * RENAME (a AS a2), '\u212a' AS y FROM alt"),
+    )
+    with connect(str(case.db), read_only=True) as db:
+        for sql in fenced_cases:
+            assert db.execute(sql).fetchall() is not None
+    for sql in fenced_cases:
+        tokenize_sql(sql, "old")
+        case.queries(sql, SIMPLE)
+        assert case.reject(6) == "old:1:19 COLUMN\n"

@@ -71,6 +71,7 @@ _STAR_PREFIXES = frozenset({
     sqlglot.TokenType.DISTINCT,
     sqlglot.TokenType.COMMA,
     sqlglot.TokenType.DOT,
+    sqlglot.TokenType.COLON,
     sqlglot.TokenType.L_PAREN,
     sqlglot.TokenType.R_PAREN,
     sqlglot.TokenType.ORDER_BY,
