@@ -65,6 +65,26 @@ _QUOTED_NAME_STRING_TYPES = frozenset({
     sqlglot.TokenType.BYTE_STRING,
     sqlglot.TokenType.HEREDOC_STRING,
 })
+_STAR_PREFIXES = frozenset({
+    sqlglot.TokenType.SELECT,
+    sqlglot.TokenType.ALL,
+    sqlglot.TokenType.DISTINCT,
+    sqlglot.TokenType.COMMA,
+    sqlglot.TokenType.DOT,
+    sqlglot.TokenType.L_PAREN,
+    sqlglot.TokenType.R_PAREN,
+    sqlglot.TokenType.ORDER_BY,
+    sqlglot.TokenType.GROUP_BY,
+})
+_STAR_NAME_ENDERS = frozenset({
+    sqlglot.TokenType.COMMA,
+    sqlglot.TokenType.FROM,
+    sqlglot.TokenType.JOIN,
+    sqlglot.TokenType.TABLE,
+    sqlglot.TokenType.USING,
+    sqlglot.TokenType.WITH,
+    sqlglot.TokenType.ALIAS,
+})
 
 class Source(NamedTuple):
     side: str
@@ -251,12 +271,13 @@ def _find_dollar_identifier(sql: str) -> int | None:
 
 
 class _Frame:
-    __slots__ = ("after_close", "kind", "mode")
+    __slots__ = ("after_close", "distinct_stage", "kind", "mode")
 
     def __init__(self, kind: str, mode: str, after_close: str) -> None:
         self.kind = kind
         self.mode = mode
         self.after_close = after_close
+        self.distinct_stage = 0
 
 
 def _is_clause_ender(token_type: sqlglot.TokenType, folded: str) -> bool:
@@ -268,11 +289,12 @@ def _is_clause_ender(token_type: sqlglot.TokenType, folded: str) -> bool:
 class _NameContext:
     """Track DuckDB syntactic name positions to distinguish quoted names from string literals."""
 
-    __slots__ = ("frames", "prev_type")
+    __slots__ = ("frames", "prev_folded", "prev_type")
 
     def __init__(self) -> None:
         self.frames = [_Frame("query", "expr", "expr")]
         self.prev_type: sqlglot.TokenType | None = None
+        self.prev_folded = ""
 
     def is_quoted_name(
         self,
@@ -283,7 +305,11 @@ class _NameContext:
     ) -> bool:
         frame = self.frames[-1]
         prev_type = self.prev_type
+        prev_folded = self.prev_folded
         self.prev_type = token_type
+        self.prev_folded = "" if prev_type == sqlglot.TokenType.DOT else folded
+        distinct_stage = frame.distinct_stage
+        frame.distinct_stage = 0
 
         if token_type == sqlglot.TokenType.R_PAREN:
             if len(self.frames) > 1 and frame.kind not in ("brace", "bracket"):
@@ -304,12 +330,12 @@ class _NameContext:
             return False
 
         if token_type == sqlglot.TokenType.L_BRACE:
-            after = "expr" if frame.mode in ("alias", "from_as") else frame.mode
+            after = "expr" if frame.mode in ("alias", "from_as", "star_replace_as") else frame.mode
             self.frames.append(_Frame("brace", "expr", after))
             return False
 
         if token_type == sqlglot.TokenType.L_BRACKET:
-            after = "expr" if frame.mode in ("alias", "from_as") else frame.mode
+            after = "expr" if frame.mode in ("alias", "from_as", "star_replace_as") else frame.mode
             self.frames.append(_Frame("bracket", "expr", after))
             return False
 
@@ -330,10 +356,14 @@ class _NameContext:
                 self.frames.append(_Frame("func", "expr", "from_item"))
             elif frame.kind == "query" and frame.mode in ("from_alias", "using"):
                 self.frames.append(_Frame("names", "expr", "from_item"))
+            elif frame.kind in ("query", "func") and frame.mode == "star_exclude":
+                self.frames.append(_Frame("names", "expr", "star"))
+            elif frame.kind in ("query", "func") and frame.mode == "star_rename":
+                self.frames.append(_Frame("names", "expr", "expr"))
             elif prev_type in (sqlglot.TokenType.VAR, sqlglot.TokenType.IDENTIFIER):
                 self.frames.append(_Frame("func", "expr", frame.mode))
             else:
-                after = "expr" if frame.mode in ("alias", "from_as") else frame.mode
+                after = "expr" if frame.mode in ("alias", "from_as", "star_replace_as") else frame.mode
                 self.frames.append(_Frame("query", "expr", after))
             return False
 
@@ -351,6 +381,70 @@ class _NameContext:
                 return True
             frame.mode = "expr"
             return False
+
+        if frame.mode == "star_replace_as":
+            if is_string:
+                return True
+            frame.mode = "star"
+            return False
+
+        if frame.kind in ("query", "func"):
+            if frame.mode == "star":
+                if token_type == sqlglot.TokenType.VAR and folded == "exclude":
+                    frame.mode = "star_exclude"
+                    return False
+                if token_type == sqlglot.TokenType.REPLACE:
+                    frame.mode = "star_replace"
+                    return False
+                if token_type == sqlglot.TokenType.RENAME:
+                    frame.mode = "star_rename"
+                    return False
+                frame.mode = "expr"
+            elif frame.mode in ("star_exclude", "star_rename"):
+                if is_string:
+                    return True
+                if token_type == sqlglot.TokenType.DOT:
+                    return False
+                if token_type in _STAR_NAME_ENDERS or _is_clause_ender(token_type, folded):
+                    frame.mode = "expr"
+                else:
+                    if next_type != sqlglot.TokenType.DOT:
+                        frame.mode = "star" if frame.mode == "star_exclude" else "expr"
+                    return False
+            elif frame.mode == "star_replace":
+                if prev_type != sqlglot.TokenType.DOT:
+                    if token_type == sqlglot.TokenType.ALIAS:
+                        frame.mode = "star_replace_as"
+                        return False
+                    if token_type == sqlglot.TokenType.RENAME:
+                        frame.mode = "star_rename"
+                        return False
+                    if token_type == sqlglot.TokenType.IS:
+                        frame.distinct_stage = 1
+                        return False
+                    if token_type == sqlglot.TokenType.NOT and distinct_stage == 1:
+                        frame.distinct_stage = 2
+                        return False
+                    if token_type == sqlglot.TokenType.DISTINCT and distinct_stage in (1, 2):
+                        frame.distinct_stage = 3
+                        return False
+                    if token_type == sqlglot.TokenType.FROM and distinct_stage == 3:
+                        return False
+                    if token_type in (sqlglot.TokenType.COMMA, sqlglot.TokenType.FROM) or _is_clause_ender(
+                        token_type, folded
+                    ):
+                        frame.mode = "expr"
+                    else:
+                        return False
+                else:
+                    return False
+            elif (
+                frame.mode == "expr"
+                and token_type == sqlglot.TokenType.STAR
+                and (prev_type in _STAR_PREFIXES or (prev_type == sqlglot.TokenType.VAR and prev_folded == "by"))
+            ):
+                frame.mode = "star"
+                return False
 
         if frame.kind == "func":
             if prev_type == sqlglot.TokenType.L_PAREN and token_type in (
@@ -479,12 +573,15 @@ class _NameContext:
                 frame.mode = "from_item"
                 return False
         elif mode == "from_on":
-            if token_type == sqlglot.TokenType.ALIAS and prev_type != sqlglot.TokenType.DOT:
+            if token_type == sqlglot.TokenType.COMMA:
+                frame.mode = "from_target"
+                return False
+            if prev_type == sqlglot.TokenType.DOT:
+                return False
+            if token_type == sqlglot.TokenType.ALIAS:
                 frame.mode = "alias"
                 return False
-            if token_type == sqlglot.TokenType.COMMA or (
-                token_type == sqlglot.TokenType.JOIN and prev_type != sqlglot.TokenType.DOT
-            ):
+            if token_type == sqlglot.TokenType.JOIN:
                 frame.mode = "from_target"
                 return False
             if _is_clause_ender(token_type, folded):
@@ -493,11 +590,20 @@ class _NameContext:
                 return False
 
         if prev_type != sqlglot.TokenType.DOT:
-            if token_type == sqlglot.TokenType.WITH and prev_type not in _TEMPORAL_WITH:
+            if token_type == sqlglot.TokenType.IS:
+                frame.distinct_stage = 1
+            elif token_type == sqlglot.TokenType.NOT and distinct_stage == 1:
+                frame.distinct_stage = 2
+            elif token_type == sqlglot.TokenType.DISTINCT and distinct_stage in (1, 2):
+                frame.distinct_stage = 3
+            elif token_type == sqlglot.TokenType.WITH and prev_type not in _TEMPORAL_WITH:
                 frame.mode = "cte_name"
             elif token_type == sqlglot.TokenType.ALIAS:
                 frame.mode = "alias"
-            elif token_type in (sqlglot.TokenType.FROM, sqlglot.TokenType.JOIN, sqlglot.TokenType.TABLE):
+            elif (
+                (token_type == sqlglot.TokenType.FROM and distinct_stage != 3)
+                or token_type in (sqlglot.TokenType.JOIN, sqlglot.TokenType.TABLE)
+            ):
                 frame.mode = "from_target"
             elif token_type == sqlglot.TokenType.USING:
                 frame.mode = "using"

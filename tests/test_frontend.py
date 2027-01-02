@@ -1315,3 +1315,322 @@ def test_unicode_comments_inside_multiword_keywords(case):
     shown = case.show(10, review=diff_out)
     assert shown.returncode == 0 and not shown.stderr
     assert "ORDER /* \u0130 */ BY a.updated DESC NULLS /* \u017f */ FIRST, a.priority" in shown.stdout
+
+
+def test_qualified_clause_keywords_in_on_clause_and_contract_precedence(case):
+    clause_keywords = (
+        "order", "group", "where", "select", "having", "qualify",
+        "limit", "offset", "fetch", "window", "union", "intersect", "except",
+    )
+    cols = ", ".join(f'"{kw}" INTEGER' for kw in clause_keywords)
+    vals = ", ".join("1" for _ in clause_keywords)
+    case.execute(f"""
+        CREATE OR REPLACE TABLE orders(
+            id INTEGER, customer INTEGER, region VARCHAR, amount DECIMAL(12,2), {cols}
+        );
+        INSERT INTO orders VALUES
+            (1, 1, 'East', 10.00, {vals}),
+            (2, 1, 'West', 20.00, {vals});
+        CREATE TABLE k(customerid INTEGER);
+        INSERT INTO k VALUES (1);
+        CREATE TABLE "\u212a"(id INTEGER, customer INTEGER);
+        INSERT INTO "\u212a" VALUES (1, 1);
+    """)
+
+    order_sql = (
+        "SELECT o.region, sum(o.amount) AS revenue "
+        "FROM orders o JOIN k d ON o.order=d.customerid, '\u212a' t "
+        "GROUP BY o.region"
+    )
+    multiline_order_sql = (
+        "SELECT o.region, sum(o.amount) AS revenue\r\n"
+        "FROM orders o JOIN k d ON o.order=d.customerid,\r\n"
+        "  '\u212a' t\r\n"
+        "GROUP BY o.region"
+    )
+    queries_to_verify = [
+        ("1:91", order_sql),
+        ("3:3", multiline_order_sql),
+    ]
+    for kw in clause_keywords:
+        lhs_sql = (
+            "SELECT o.region, sum(o.amount) AS revenue "
+            f"FROM orders o JOIN k d ON o.{kw}=d.customerid, '\u212a' t GROUP BY o.region"
+        )
+        rhs_sql = (
+            "SELECT o.region, sum(o.amount) AS revenue "
+            f"FROM orders o JOIN k d ON d.customerid=o.{kw}, '\u212a' t GROUP BY o.region"
+        )
+        prefix_sql = (
+            "SELECT o.region, sum(o.amount) AS revenue "
+            f"FROM orders o JOIN k d ON o.{kw}=d.customerid, t: '\u212a' GROUP BY o.region"
+        )
+        join_sql = (
+            "SELECT o.region, sum(o.amount) AS revenue "
+            f"FROM orders o JOIN k d ON o.{kw}=d.customerid "
+            "LEFT JOIN '\u212a' t ON o.id=t.id GROUP BY o.region"
+        )
+        for sql in (lhs_sql, rhs_sql, prefix_sql, join_sql):
+            queries_to_verify.append((f"1:{sql.index(chr(0x212a))}", sql))
+
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql in queries_to_verify:
+            assert db.execute(sql).fetchall() is not None
+
+    for loc, sql in queries_to_verify:
+        with pytest.raises(Fence, match=rf"^old:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "old")
+        with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "new")
+
+    # Installed CLI checks, including invalid --fact precedence and no artifact emission.
+    for loc, sql in (
+        ("1:91", order_sql),
+        ("3:3", multiline_order_sql),
+        (f"1:{queries_to_verify[2][1].index(chr(0x212a))}", queries_to_verify[2][1]),
+        (f"1:{queries_to_verify[6][1].index(chr(0x212a))}", queries_to_verify[6][1]),
+    ):
+        for fact_arg in ("orders.id", "orders.\u212a", "\u212a.id", "orders.bad col"):
+            case.queries(sql, SIMPLE)
+            assert case.reject(6, fact=fact_arg) == f"old:{loc} IDENTIFIER\n"
+            case.queries(SIMPLE, sql)
+            assert case.reject(6, fact=fact_arg) == f"new:{loc} IDENTIFIER\n"
+
+    # Positive control: qualified keyword in ON followed by ordinary WHERE literal keeps GRAMMAR fence.
+    fenced_sql = (
+        "SELECT o.region, sum(o.amount) AS revenue "
+        "FROM orders o JOIN k d ON o.order=d.customerid "
+        "WHERE o.region <> '\u212a' GROUP BY o.region"
+    )
+    with connect(str(case.db), read_only=True) as db:
+        assert db.execute(fenced_sql).fetchall() is not None
+    tokenize_sql(fenced_sql, "old")
+    case.queries(fenced_sql, SIMPLE)
+    assert case.reject(6) == "old:1:69 GRAMMAR\n"
+
+
+def test_is_distinct_from_preserves_literals_and_fences_grammar(case):
+    case.execute("""
+        CREATE OR REPLACE TABLE orders(
+            id INTEGER, region VARCHAR, amount DECIMAL(12,2), "distinct" VARCHAR, "\u212a" INTEGER
+        );
+        INSERT INTO orders VALUES (1, 'East', 10.00, 'East', 1), (2, 'West', 20.00, 'West', 2);
+        CREATE TABLE "\u212a"(id INTEGER, region VARCHAR, amount DECIMAL(12,2), "distinct" VARCHAR);
+        INSERT INTO "\u212a" VALUES (1, 'East', 10.00, 'East');
+    """)
+
+    ident_cases = [
+        (
+            "1:92",
+            'select region, sum(amount) as revenue from orders where region IS DISTINCT FROM \'East\' AND "\u212a" = 1 group by region',
+        ),
+        (
+            "1:96",
+            'select region, sum(amount) as revenue from orders where region IS NOT DISTINCT FROM \'East\' AND "\u212a" = 1 group by region',
+        ),
+        (
+            "1:89",
+            'select region, sum(amount) as revenue from orders where region IS DISTINCT FROM \'\u212a\' AND "\u212a" = 1 group by region',
+        ),
+        (
+            "1:93",
+            'select region, sum(amount) as revenue from orders where region IS NOT DISTINCT FROM \'\u212a\' AND "\u212a" = 1 group by region',
+        ),
+        (
+            "1:97",
+            "select region, sum(amount) as revenue from orders where region IS NOT DISTINCT FROM '\u0130zmir' AND \u212a = 1 group by region",
+        ),
+        (
+            "1:94",
+            'select region, sum(amount) as revenue from orders where (region IS DISTINCT FROM \'East\') AND "\u212a" = 1 group by region',
+        ),
+        (
+            "1:120",
+            'select region, sum(amount) as revenue from orders where region IS /* \u212a */ NOT /* \u0130 */ DISTINCT /* \u017f */ FROM \'East\' AND "\u212a" = 1 group by region',
+        ),
+        (
+            "3:7",
+            (
+                "select region, sum(amount) as revenue\r\n"
+                "from orders where region IS DISTINCT FROM '\u212a'\r\n"
+                '  AND "\u212a" = 1\r\n'
+                "group by region"
+            ),
+        ),
+        # Genuine FROM-clause string-quoted tables after IS DISTINCT FROM or a column/alias named distinct still fail.
+        (
+            "1:101",
+            "select region, sum(amount) as revenue from orders where region IS DISTINCT FROM (select region from '\u212a' limit 1) group by region",
+        ),
+        (
+            "1:79",
+            "select region, sum(amount) as revenue from orders where id in (select id from '\u212a' where region IS DISTINCT FROM 'East') group by region",
+        ),
+        (
+            "1:44",
+            "select region IS DISTINCT FROM 'East' from '\u212a'",
+        ),
+        (
+            "1:24",
+            "select o.distinct from '\u212a' o",
+        ),
+        (
+            "1:28",
+            "select id as distinct from '\u212a'",
+        ),
+    ]
+
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql in ident_cases:
+            assert db.execute(sql).fetchall() is not None
+
+    for loc, sql in ident_cases:
+        with pytest.raises(Fence, match=rf"^old:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "old")
+        crlf_sql = sql.replace("\n", "\r\n") if "\r\n" not in sql else sql
+        with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+            tokenize_sql(crlf_sql, "new")
+
+    for loc, sql in ident_cases[:4] + [ident_cases[7], ident_cases[8]]:
+        for fact_arg in ("orders.id", "orders.\u212a"):
+            case.queries(sql, SIMPLE)
+            assert case.reject(6, fact=fact_arg) == f"old:{loc} IDENTIFIER\n"
+            case.queries(SIMPLE, sql)
+            assert case.reject(6, fact=fact_arg) == f"new:{loc} IDENTIFIER\n"
+
+    # Without an invalid identifier, IS [NOT] DISTINCT FROM preserves the GRAMMAR fence (never IDENTIFIER).
+    fenced_cases = (
+        "select region, sum(amount) as revenue from orders where region IS DISTINCT FROM 'East' group by region",
+        "select region, sum(amount) as revenue from orders where region IS NOT DISTINCT FROM 'East' group by region",
+        "select region, sum(amount) as revenue from orders where region IS DISTINCT FROM '\u212a' group by region",
+        "select region, sum(amount) as revenue from orders where region IS NOT DISTINCT FROM '\u212a' group by region",
+        "select region, sum(amount) as revenue from orders where orders.distinct IS DISTINCT FROM '\u212a' group by region",
+    )
+    with connect(str(case.db), read_only=True) as db:
+        for sql in fenced_cases:
+            assert db.execute(sql).fetchall() is not None
+    for sql in fenced_cases:
+        tokenize_sql(sql, "old")
+        case.queries(sql, SIMPLE)
+        err = case.reject(6)
+        assert err.endswith(" GRAMMAR\n") and "IDENTIFIER" not in err
+
+
+def test_star_modifiers_exclude_rename_replace_identifiers_and_grammar_fence(case):
+    case.execute("""
+        CREATE TABLE alt(id INTEGER, "\u212a" INTEGER, a INTEGER, b INTEGER, s VARCHAR);
+        INSERT INTO alt VALUES (1, 2, 3, 4, 'East');
+        CREATE TABLE "\u212a"(id INTEGER, a INTEGER, b INTEGER);
+        INSERT INTO "\u212a" VALUES (1, 2, 3);
+    """)
+
+    def wrap(cte_select: str) -> str:
+        return f"WITH d AS ({cte_select}) SELECT region, sum(amount) AS revenue FROM orders GROUP BY region"
+
+    ident_cases = [
+        # Exact reviewer repros for EXCLUDE and RENAME (parenthesized and unparenthesized)
+        ("1:30", wrap("SELECT * EXCLUDE ('\u212a') FROM alt")),
+        ("1:29", wrap("SELECT * EXCLUDE '\u212a' FROM alt")),
+        ("1:33", wrap("SELECT * EXCLUDE (a, '\u212a') FROM alt")),
+        ("1:34", wrap("SELECT * EXCLUDE (alt.'\u212a') FROM alt")),
+        ("1:33", wrap("SELECT * EXCLUDE alt.'\u212a' FROM alt")),
+        ("1:34", wrap("SELECT alt.* EXCLUDE ('\u212a') FROM alt")),
+        ("1:33", wrap("SELECT alt.* EXCLUDE '\u212a' FROM alt")),
+        ("1:30", wrap("SELECT * EXCLUDE ('a') FROM alt")),
+        ("1:29", wrap("SELECT * EXCLUDE 'a' FROM alt")),
+        ("1:30", wrap("SELECT * EXCLUDE (E'a') FROM alt")),
+        ("1:30", wrap("SELECT * EXCLUDE ($$a$$) FROM alt")),
+        ("1:29", wrap("SELECT * RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:28", wrap("SELECT * RENAME '\u212a' AS unused FROM alt")),
+        ("1:38", wrap("SELECT * RENAME (a AS a2, '\u212a' AS unused) FROM alt")),
+        ("1:33", wrap("SELECT * RENAME (alt.'\u212a' AS unused) FROM alt")),
+        ("1:32", wrap("SELECT * RENAME alt.'\u212a' AS unused FROM alt")),
+        ("1:33", wrap("SELECT alt.* RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:32", wrap("SELECT alt.* RENAME '\u212a' AS unused FROM alt")),
+        ("1:29", wrap("SELECT * RENAME ('a' AS unused) FROM alt")),
+        ("1:28", wrap("SELECT * RENAME 'a' AS unused FROM alt")),
+        # Chained modifiers (REPLACE string literals must be skipped while later RENAME names are caught)
+        ("1:41", wrap("SELECT * EXCLUDE (a) RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:38", wrap("SELECT * EXCLUDE a RENAME '\u212a' AS unused FROM alt")),
+        ("1:48", wrap("SELECT * REPLACE ('\u212a' AS s) RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:45", wrap("SELECT * REPLACE '\u212a' AS s RENAME '\u212a' AS unused FROM alt")),
+        ("1:50", wrap("SELECT * REPLACE (1 + 2) AS a RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:58", wrap("SELECT * EXCLUDE a REPLACE ('\u212a' AS s) RENAME ('\u212a' AS unused) FROM alt")),
+        # COLUMNS(* ...), DISTINCT ON (...) *, ORDER BY *
+        ("1:38", wrap("SELECT COLUMNS(* EXCLUDE ('\u212a')) FROM alt")),
+        ("1:37", wrap("SELECT COLUMNS(* RENAME ('\u212a' AS unused)) FROM alt")),
+        ("1:47", wrap("SELECT DISTINCT ON (id) * EXCLUDE ('\u212a') FROM alt")),
+        ("1:51", wrap("SELECT id FROM alt ORDER BY * EXCLUDE ('\u212a')")),
+        # Multiline CRLF coordinates
+        (
+            "3:12",
+            (
+                "WITH d AS (\r\n"
+                "  SELECT *\r\n"
+                "  EXCLUDE ('\u212a') FROM alt\r\n"
+                ")\r\n"
+                "SELECT region, sum(amount) AS revenue FROM orders GROUP BY region"
+            ),
+        ),
+        (
+            "3:11",
+            (
+                "WITH d AS (\r\n"
+                "  SELECT *\r\n"
+                "  RENAME ('\u212a' AS unused) FROM alt\r\n"
+                ")\r\n"
+                "SELECT region, sum(amount) AS revenue FROM orders GROUP BY region"
+            ),
+        ),
+    ]
+
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql in ident_cases:
+            assert db.execute(sql).fetchall() is not None
+
+    for loc, sql in ident_cases:
+        with pytest.raises(Fence, match=rf"^old:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "old")
+        crlf_sql = sql.replace("\n", "\r\n") if "\r\n" not in sql else sql
+        with pytest.raises(Fence, match=rf"^new:{loc} IDENTIFIER$"):
+            tokenize_sql(crlf_sql, "new")
+
+    cli_subset = [
+        ident_cases[0],   # EXCLUDE ('K')
+        ident_cases[1],   # EXCLUDE 'K'
+        ident_cases[11],  # RENAME ('K' AS unused)
+        ident_cases[12],  # RENAME 'K' AS unused
+        ident_cases[22],  # REPLACE ('K' AS s) RENAME ('K' AS unused)
+        ident_cases[26],  # COLUMNS(* EXCLUDE ('K'))
+        ident_cases[30],  # CRLF EXCLUDE
+        ident_cases[31],  # CRLF RENAME
+    ]
+    for loc, sql in cli_subset:
+        for fact_arg in ("orders.id", "orders.\u212a"):
+            case.queries(sql, SIMPLE)
+            assert case.reject(6, fact=fact_arg) == f"old:{loc} IDENTIFIER\n"
+            case.queries(SIMPLE, sql)
+            assert case.reject(6, fact=fact_arg) == f"new:{loc} IDENTIFIER\n"
+
+    # ASCII star modifiers and Unicode literals in REPLACE or subsequent projections stay outside
+    # the executable grammar (PROJECTION fence, never IDENTIFIER).
+    fenced_star_cases = (
+        wrap("SELECT * EXCLUDE (a) FROM alt"),
+        wrap("SELECT * EXCLUDE a FROM alt"),
+        wrap("SELECT * RENAME (a AS unused) FROM alt"),
+        wrap("SELECT * RENAME a AS unused FROM alt"),
+        wrap("SELECT * REPLACE ('\u212a' AS s) FROM alt"),
+        wrap("SELECT * REPLACE '\u212a' AS s FROM alt"),
+        wrap("SELECT * EXCLUDE (a), '\u212a' AS x FROM alt"),
+        wrap("SELECT * EXCLUDE a, '\u212a' AS x FROM alt"),
+        wrap("SELECT * RENAME (a AS a2), '\u212a' AS x FROM alt"),
+        wrap("SELECT * RENAME a AS a2, '\u212a' AS x FROM alt"),
+    )
+    with connect(str(case.db), read_only=True) as db:
+        for sql in fenced_star_cases:
+            assert db.execute(sql).fetchall() is not None
+    for sql in fenced_star_cases:
+        tokenize_sql(sql, "old")
+        case.queries(sql, SIMPLE)
+        assert case.reject(6) == "old:1:21 PROJECTION\n"
+
