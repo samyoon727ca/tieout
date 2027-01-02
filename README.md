@@ -95,8 +95,18 @@ nonrecursive dimension CTEs. A supported CTE may use
 `QUALIFY ROW_NUMBER() OVER (PARTITION BY join_key ORDER BY ...) = 1` with
 one or two direct ordering columns. Filters support conjunctions of simple
 column-to-literal comparisons and NULL tests on the fact and ordinary
-dimensions. Measure lookups must be single-valued. See the exhaustive grammar
-and fences in [CHARTER.md §3.3](CHARTER.md#33-supported-sql).
+dimensions. Measure lookups must be single-valued. SQL identifiers must be ASCII
+(`[A-Za-z_][A-Za-z_0-9]*`, unquoted or double-quoted) with ASCII-only case
+folding; Unicode is allowed in single-quoted string literals and SQL comments
+(including comments between `GROUP BY`, `ORDER BY`, and `PARTITION BY`; nested
+block comments with adjacent delimiters such as `/*/*...*/*/` are rejected with
+`PARSE` due to SQLGlot's tokenizer). An exit-6 `IDENTIFIER` diagnostic covers
+invalid, non-ASCII, or string-quoted identifiers (including single-quoted names
+in `WITH`, `AS`, `FROM`, `JOIN`, `USING`, `EXCLUDE`, `RENAME`, prefix-alias, and column-alias positions), unsafe
+whitespace or separator characters (including BOMs), and non-ASCII tokens
+outside supported single-quoted string literals and comments (such as Unicode
+`E'...'` strings, dollar-quoted strings, or non-ASCII misspelled keywords). See
+the exhaustive grammar and fences in [CHARTER.md §3.3](CHARTER.md#33-supported-sql).
 
 Tieout uses local inputs, read-only snapshot access and an in-memory session.
 Certification is specific to the captured snapshot, fact grain, measure and SQL
