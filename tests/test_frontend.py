@@ -5,6 +5,7 @@ import duckdb
 import pytest
 import sqlglot
 from conftest import SIMPLE
+from sqlglot.dialects.duckdb import DuckDB
 
 from tieout.core.frontend import (
     Column,
@@ -1770,3 +1771,240 @@ def test_prefix_alias_star_modifiers_and_contract_precedence(case):
         tokenize_sql(sql, "old")
         case.queries(sql, SIMPLE)
         assert case.reject(6) == "old:1:19 COLUMN\n"
+
+
+def test_begin_command_prefix_and_statement_boundaries(case):
+    case.execute("""
+        CREATE TABLE Begin (
+            id INTEGER, region VARCHAR, amount DECIMAL(12,2)
+        );
+        INSERT INTO Begin VALUES (1, '\u212a', 10.00), (2, 'East', 20.00);
+        CREATE TABLE alt (
+            id INTEGER, "\u212a" INTEGER, begin INTEGER, a INTEGER, s VARCHAR
+        );
+        INSERT INTO alt VALUES (1, 2, 3, 4, 'East');
+    """)
+
+    sql_rename_lit = "select region, sum(amount) as revenue from Begin ReName where region = '\u212a' group by region"
+    sql_exec_lit = "select region, sum(amount) as revenue from Begin Execute where region = '\u212a' group by region"
+    sql_rename_qual = (
+        "select ReName.region, sum(ReName.amount) as revenue "
+        "from Begin ReName where ReName.region = '\u212a' group by ReName.region"
+    )
+    sql_rename_diff = sql_rename_lit.replace("= '\u212a'", "<> '\u212a'")
+
+    # Valid mixed-case Begin + implicit ReName/Execute aliases with Unicode literals pass end-to-end
+    # with exact original source spans at both 1 and 4 DuckDB threads.
+    for sql, alias_name, expected_scan in (
+        (sql_rename_lit, "rename", "Begin ReName"),
+        (sql_exec_lit, "execute", "Begin Execute"),
+        (sql_rename_qual, "rename", "Begin ReName"),
+    ):
+        case.queries(sql, sql)
+        args = case.args()
+        args.fact = "Begin.id"
+        with snapshot(args) as snap:
+            assert snap.db.execute(sql).fetchall() == [("\u212a", Decimal("10.00"))]
+            query = Query(sql, "old", snap, args)
+            assert isinstance(query.tree, sqlglot.exp.Select)
+            assert list(query.scans.values()) == [("begin", alias_name)]
+            assert [sql[s.start:s.end] for s in query.sources if s.kind == "scan"] == [expected_scan]
+            for s in query.sources:
+                for offset, line, column in ((s.start, s.line, s.column), (s.end, s.end_line, s.end_column)):
+                    assert (line, column) == (sql[:offset].count("\n") + 1, len(sql[:offset].split("\n")[-1]) + 1)
+                assert sql[s.start:s.end].strip() == sql[s.start:s.end] != ""
+
+    for threads in (1, 4):
+        for old_sql, new_sql in (
+            (sql_rename_lit, sql_rename_lit),
+            (sql_exec_lit, sql_exec_lit),
+            (sql_rename_lit, sql_rename_qual),
+        ):
+            case.queries(old_sql, new_sql)
+            run = case.cli("--threads", str(threads), fact="Begin.id")
+            assert run.returncode == 0 and not run.stderr
+            assert run.stdout.startswith("Phase 1 summary: identical\nCheck A: passed\n")
+            assert "Group '\u212a' 10.00 \u2192 10.00 (delta 0.00)\n" in run.stdout
+            assert "Check B: passed\nCheck C: passed\n" in run.stdout
+
+    diff_out = case.root / "begin_rename_diff.duckdb"
+    case.queries(sql_rename_lit, sql_rename_diff)
+    diff = case.cli("--threads", "1", fact="Begin.id", out=diff_out)
+    assert diff.returncode == 1 and not diff.stderr
+    assert "Gross 30.00\nChanged facts 2\n" in diff.stdout
+    assert "Check B: passed\nCheck C: passed\n" in diff.stdout
+    shown = case.show(1, review=diff_out)
+    assert shown.returncode == 0 and not shown.stderr
+    assert "region <> '\u212a'" in shown.stdout
+
+    # Add a non-ASCII column to Begin to verify real DuckDB acceptance and exit-6 IDENTIFIER rejection.
+    case.execute('ALTER TABLE Begin ADD COLUMN "\u212a" INTEGER; UPDATE Begin SET "\u212a" = id')
+
+    # Sweep every keyword in DuckDB.Tokenizer.COMMANDS accepted by DuckDB as an implicit alias after Begin.
+    command_keywords = sorted(
+        k.title() for k, tt in DuckDB.Tokenizer.KEYWORDS.items() if tt in DuckDB.Tokenizer.COMMANDS
+    )
+    checked_commands = 0
+    case.queries(sql_rename_lit, sql_rename_lit)
+    args = case.args()
+    args.fact = "Begin.id"
+    with snapshot(args) as snap:
+        for kw in command_keywords:
+            lit_sql = f"select region, sum(amount) as revenue from Begin {kw} where region = '\u212a' group by region"
+            try:
+                assert snap.db.execute(lit_sql).fetchall() == [("\u212a", Decimal("10.00"))]
+            except duckdb.Error:
+                continue
+            checked_commands += 1
+            query = Query(lit_sql, "old", snap, args)
+            assert isinstance(query.tree, sqlglot.exp.Select)
+            assert list(query.scans.values()) == [("begin", fold_ascii(kw))]
+
+            for tok in ('"\u212a"', "\u212a"):
+                bad_sql = f"select region, sum(amount) as revenue from Begin {kw} where {tok} = 1 group by region"
+                assert snap.db.execute(bad_sql).fetchall() == [("\u212a", Decimal("10.00"))]
+                col = bad_sql.index(tok) + 1
+                with pytest.raises(Fence, match=rf"^old:1:{col} IDENTIFIER$"):
+                    tokenize_sql(bad_sql, "old")
+                with pytest.raises(Fence, match=rf"^old:1:{col} IDENTIFIER$"):
+                    Query(bad_sql, "old", snap, args)
+    assert checked_commands >= 8
+
+    # Invalid quoted and unquoted identifiers after Begin ReName / Begin Execute fail with IDENTIFIER (not PARSE).
+    begin_ident_cases = [
+        ("1:63", 'select region, sum(amount) as revenue from Begin ReName where "\u212a" = 1 group by region'),
+        ("1:63", "select region, sum(amount) as revenue from Begin ReName where \u212a = 1 group by region"),
+        ("1:64", 'select region, sum(amount) as revenue from Begin Execute where "\u212a" = 1 group by region'),
+        ("1:64", "select region, sum(amount) as revenue from Begin Execute where \u212a = 1 group by region"),
+        (
+            "3:9",
+            (
+                "select region, sum(amount) as revenue\r\n"
+                "from Begin ReName\r\n"
+                '  where "\u212a" = 1\r\n'
+                "group by region"
+            ),
+        ),
+        (
+            "3:9",
+            (
+                "select region, sum(amount) as revenue\r\n"
+                "from Begin Execute\r\n"
+                "  where \u212a = 1\r\n"
+                "group by region"
+            ),
+        ),
+    ]
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql in begin_ident_cases:
+            assert db.execute(sql).fetchall() == [("\u212a", Decimal("10.00"))]
+    for loc, sql in begin_ident_cases:
+        for fact_arg in ("Begin.id", "Begin.\u212a"):
+            case.queries(sql, sql_rename_lit)
+            assert case.reject(6, fact=fact_arg) == f"old:{loc} IDENTIFIER\n"
+            case.queries(sql_rename_lit, sql)
+            assert case.reject(6, fact=fact_arg) == f"new:{loc} IDENTIFIER\n"
+
+    # Chained star modifiers with `begin` (and all DuckDB-accepted keywords) before RENAME / REPLACE.
+    def wrap(cte_select: str) -> str:
+        return f"WITH d AS ({cte_select}) select region, sum(amount) as revenue from orders group by region"
+
+    chained_begin_cases = [
+        ("1:46", wrap("SELECT x: * EXCLUDE begin RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:43", wrap("SELECT * EXCLUDE begin RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:65", wrap("SELECT x: * EXCLUDE begin REPLACE ('\u212a' AS s) RENAME ('\u212a' AS unused) FROM alt")),
+        ("1:51", wrap("SELECT x: * REPLACE 1 AS begin RENAME ('\u212a' AS unused) FROM alt")),
+        (
+            "3:11",
+            (
+                "WITH d AS (\r\n"
+                "  SELECT x: * EXCLUDE begin\r\n"
+                "  RENAME ('\u212a' AS unused) FROM alt\r\n"
+                ")\r\n"
+                "select region, sum(amount) as revenue from orders group by region"
+            ),
+        ),
+    ]
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql in chained_begin_cases:
+            assert db.execute(sql).fetchall() is not None
+        standalone = "SELECT x: * EXCLUDE begin RENAME ('\u212a' AS unused) FROM alt"
+        assert db.execute(standalone).fetchall() is not None
+        with pytest.raises(Fence, match=r"^old:1:35 IDENTIFIER$"):
+            tokenize_sql(standalone, "old")
+
+        # Sweep duckdb_keywords() for `SELECT x: * EXCLUDE <kw> RENAME ('K' AS unused) FROM alt`.
+        keywords = [
+            row[0] for row in db.execute("SELECT keyword_name FROM duckdb_keywords() ORDER BY keyword_name").fetchall()
+        ]
+    with connect() as mem:
+        excl_ren_checked = 0
+        for kw in keywords:
+            try:
+                mem.execute(f'CREATE OR REPLACE TABLE alt(id INTEGER, "\u212a" INTEGER, s VARCHAR, "{kw}" INTEGER)')
+                mem.execute("INSERT INTO alt VALUES (1, 2, 'East', 3)")
+            except duckdb.Error:
+                mem.execute('CREATE OR REPLACE TABLE alt(id INTEGER, "\u212a" INTEGER, s VARCHAR)')
+                mem.execute("INSERT INTO alt VALUES (1, 2, 'East')")
+            sql = f"SELECT x: * EXCLUDE {kw} RENAME ('\u212a' AS unused) FROM alt"
+            try:
+                mem.execute(sql).fetchall()
+            except duckdb.Error:
+                continue
+            excl_ren_checked += 1
+            col = sql.index("'\u212a'") + 1
+            with pytest.raises(Fence, match=rf"^old:1:{col} IDENTIFIER$"):
+                tokenize_sql(sql, "old")
+        assert excl_ren_checked > 300
+
+    for loc, sql in chained_begin_cases:
+        for fact_arg in ("orders.id", "orders.\u212a"):
+            case.queries(sql, SIMPLE)
+            assert case.reject(6, fact=fact_arg) == f"old:{loc} IDENTIFIER\n"
+            case.queries(SIMPLE, sql)
+            assert case.reject(6, fact=fact_arg) == f"new:{loc} IDENTIFIER\n"
+
+    # Multi-token commands at token 0 and after ';' do not collapse tokens into synthetic strings.
+    for expected, sql in (
+        ("old:1:16 IDENTIFIER", 'EXPLAIN SELECT "\u212a" FROM orders'),
+        ("old:1:13 IDENTIFIER", 'SHOW SELECT "\u212a" FROM orders'),
+        ("old:1:83 IDENTIFIER", SIMPLE + '; EXPLAIN SELECT "\u212a" FROM orders'),
+        ("old:1:80 IDENTIFIER", SIMPLE + '; SHOW SELECT "\u212a" FROM orders'),
+        ("old:1:77 IDENTIFIER", SIMPLE + '; CALL foo("\u212a")'),
+        ("old:1:1 GRAMMAR", "EXPLAIN " + SIMPLE),
+        ("old:1:68 TRAILING_SQL", SIMPLE + "; EXPLAIN SELECT 1"),
+    ):
+        case.queries(sql, SIMPLE)
+        assert case.reject(6) == f"{expected}\n"
+
+
+def test_multiword_sqlglot_keywords_as_table_alias_column_lists(case):
+    case.execute("""
+        CREATE TABLE Double (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO Double VALUES (1, 'East', 10.00);
+        CREATE TABLE Char (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO Char VALUES (1, 'East', 10.00);
+        CREATE TABLE Character (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO Character VALUES (1, 'East', 10.00);
+        CREATE TABLE Grouping (id INTEGER, region VARCHAR, amount DECIMAL(12,2));
+        INSERT INTO Grouping VALUES (1, 'East', 10.00);
+    """)
+    cases = [
+        ("1:61", "select region, sum(amount) as revenue from Double Precision('\u212a') group by region"),
+        ("1:66", "select region, sum(amount) as revenue from main.Double Precision('\u212a') group by region"),
+        ("2:11", "select region, sum(amount) as revenue from Double\r\nPrecision('\u212a') group by region"),
+        ("1:57", "select region, sum(amount) as revenue from Char Varying('\u212a') group by region"),
+        ("1:58", "select region, sum(amount) as revenue from Character Set('\u212a') group by region"),
+        ("1:62", "select region, sum(amount) as revenue from Character Varying('\u212a') group by region"),
+        ("1:58", "select region, sum(amount) as revenue from Grouping Sets('\u212a') group by region"),
+    ]
+    with connect(str(case.db), read_only=True) as db:
+        for _, sql in cases:
+            assert db.execute(sql).fetchall() == [("East", Decimal("10.00"))]
+    for loc, sql in cases:
+        with pytest.raises(Fence, match=rf"^old:{loc} IDENTIFIER$"):
+            tokenize_sql(sql, "old")
+        case.queries(sql, SIMPLE)
+        assert case.reject(6) == f"old:{loc} IDENTIFIER\n"
+        case.queries(SIMPLE, sql)
+        assert case.reject(6) == f"new:{loc} IDENTIFIER\n"

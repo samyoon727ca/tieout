@@ -197,6 +197,9 @@ def _scan_escape_string(sql: str, start: int) -> int | None:
 
 
 class _DuckDBTokenizer(DuckDB.Tokenizer):
+    COMMANDS = DuckDB.Tokenizer.COMMANDS - DuckDB.Tokenizer.COMMANDS
+    COMMAND_PREFIX_TOKENS = DuckDB.Tokenizer.COMMAND_PREFIX_TOKENS - {sqlglot.TokenType.BEGIN}
+
     def _scan_string(self, start: str) -> bool:
         if start in ("e'", "E'"):
             end = _scan_escape_string(self.sql, self._start)
@@ -527,10 +530,10 @@ class _NameContext:
             ):
                 frame.mode = "expr"
             else:
-                frame.mode = "from_table"
+                frame.mode = "from_alias" if " " in folded else "from_table"
                 return False
         elif mode == "from_dot":
-            frame.mode = "from_table"
+            frame.mode = "from_alias" if " " in folded else "from_table"
             return False
         elif mode in ("from_table", "from_item", "from_alias"):
             if mode == "from_table" and token_type == sqlglot.TokenType.COLON:
@@ -687,10 +690,10 @@ def tokenize_sql(sql: str, side: str) -> LexedSQL:
             if not ok:
                 raise _identifier_error(source, side, token.start)
             folded = fold_ascii(raw)
-            is_quoted_str = token.token_type in _QUOTED_NAME_STRING_TYPES
-            if name_context.is_quoted_name(token.token_type, folded, is_quoted_str, next_type):
-                raise _identifier_error(source, side, token.start)
             norm = " ".join(folded.split())
+            is_quoted_str = token.token_type in _QUOTED_NAME_STRING_TYPES
+            if name_context.is_quoted_name(token.token_type, norm, is_quoted_str, next_type):
+                raise _identifier_error(source, side, token.start)
         starts[len(text)] = token.start
         text += norm + " "
         ends[len(text)] = token_end
